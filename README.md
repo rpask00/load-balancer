@@ -67,7 +67,7 @@ server, the TUI thread, and the background loops all coordinate through.
 | --- | --- |
 | `src/main.rs` | Entry point. Parses node flags, boots the HTTP server, TUI (or headless mode), and background loops (health check, pruning, auto-strategy). |
 | `src/server.rs` | `axum` router: `POST /strategy` admin endpoint and the reverse proxy fallback. |
-| `src/raft/` | Raft with openraft: type config, in-memory log store, state machine applying `Command`s to the `LoadBalancer`, HTTP network, and the internal `/raft/*` + `/cluster/*` server. |
+| `src/raft/` | Raft with openraft: type config, bootstrap/join, in-memory log store, state machine applying `Command`s to the `LoadBalancer`, HTTP network, the `Proposer` (single write path with leader forwarding), and the internal `/raft/*` + `/cluster/*` server. |
 | `src/config.rs` | `NodeConfig` (per-node CLI flags) and cluster-wide constants (worker port range). |
 | `src/load_balancer/load_balancer.rs` | Core `LoadBalancer`: worker pool, port pool, request preparation, strategy management, lifecycle. |
 | `src/load_balancer/worker.rs` | `Worker`: spawns/manages an `lb_worker` child process, proxies requests, tracks status. |
@@ -113,9 +113,10 @@ This crate produces three binaries:
    strong-reference count.
 4. **Background loops.** A periodic health check (every ~5s), worker pruning +
    port reclamation (a tokio task, ~1s; the lock is not held while waiting for
-   a worker process to exit), and the decision engine that re-applies a
-   strategy (every ~5s) while auto mode is on. A manual strategy choice turns
-   auto mode off until you select "Auto" again.
+   a worker process to exit), and the decision engine (every ~5s, on the Raft
+   leader, while auto mode is on). Their changes are proposed through Raft
+   like any other. A manual strategy choice turns auto mode off until you
+   select "Auto" again.
 5. **TUI.** The dashboard renders the worker table and lets you add/delete
    workers and change the active mode using the keyboard or mouse.
 
@@ -160,6 +161,7 @@ ports starting at `3000`.
 | `--host` | `127.0.0.1` | Address the node listens on; its worker processes bind to it too. Must be a concrete IP (not `0.0.0.0`) |
 | `--port` | `1337` | Port for client traffic and the admin API (must be outside the worker port range) |
 | `--raft-port` | `21001` | Internal port: Raft RPCs between nodes and cluster administration (`/raft/*`, `/cluster/*`) |
+| `--join` | — | Raft address of a cluster member to join; without it the node starts a new one-node cluster |
 | `--workers` | `25` | Worker processes started at boot |
 | `--headless` | off | No TUI; logs also go to stderr; stop with Ctrl+C or SIGTERM |
 | `--log-file` | `tui.log` | Log file |
@@ -171,61 +173,65 @@ cargo run --bin load_balancer -- --headless --workers 5
 ### Running a Raft cluster
 
 Nodes replicate their configuration (strategy, auto mode, worker registry)
-with Raft ([openraft](https://github.com/databendlabs/openraft)). Every node
-proxies client traffic to all workers in the shared registry; a managed worker
-process is started only by its owner node.
+with Raft ([openraft](https://github.com/databendlabs/openraft)). Every change
+— from the TUI, `POST /strategy`, the decision engine, the startup workers,
+pruning and shutdown — is proposed to Raft and takes effect only once it is
+committed; a follower forwards it to the leader. Every node proxies client
+traffic to all workers in the shared registry; a managed worker process is
+started only by its owner node.
 
-Workers get ports from `3000` on the node's host, so give nodes on one machine
-different loopback addresses (Linux routes all of `127.0.0.0/8` to `lo`):
+A node started without `--join` forms a one-node cluster (that's also the
+plain single-node setup). Others join it with `--join <raft address of any
+member>`. Workers get ports from `3000` on the node's host, so give nodes on
+one machine different loopback addresses (Linux routes all of `127.0.0.0/8`
+to `lo`):
 
 ```bash
 cargo build
-./target/debug/load_balancer --headless --node-id 1 --host 127.0.0.1 --workers 0 --log-file node1.log
-./target/debug/load_balancer --headless --node-id 2 --host 127.0.0.2 --workers 0 --log-file node2.log
-./target/debug/load_balancer --headless --node-id 3 --host 127.0.0.3 --workers 0 --log-file node3.log
+./target/debug/load_balancer --headless --node-id 1 --host 127.0.0.1 --log-file node1.log
+./target/debug/load_balancer --headless --node-id 2 --host 127.0.0.2 --log-file node2.log --join 127.0.0.1:21001
+./target/debug/load_balancer --headless --node-id 3 --host 127.0.0.3 --log-file node3.log --join 127.0.0.1:21001
 ```
 
-Form the cluster through the first node's internal port:
+Each node adds its own `--workers` once the cluster has a leader, so the
+registry above ends up with 75 workers: 25 run by each node. Changes made on
+any node apply everywhere:
 
 ```bash
-# 1. node 1 becomes a one-node cluster (and its leader)
-curl -X POST http://127.0.0.1:21001/cluster/init
-# 2. replicate the log to nodes 2 and 3 (blocks until they caught up)
-curl -X POST http://127.0.0.1:21001/cluster/add-learner -H 'Content-Type: application/json' \
-  -d '{"node_id": 2, "raft_addr": "127.0.0.2:21001", "http_addr": "127.0.0.2:1337"}'
-curl -X POST http://127.0.0.1:21001/cluster/add-learner -H 'Content-Type: application/json' \
-  -d '{"node_id": 3, "raft_addr": "127.0.0.3:21001", "http_addr": "127.0.0.3:1337"}'
-# 3. make all three voters
-curl -X POST http://127.0.0.1:21001/cluster/change-membership -H 'Content-Type: application/json' -d '[1, 2, 3]'
+curl -X POST http://127.0.0.3:1337/strategy -d '{"strategy": "Round Robin"}'   # forwarded to the leader
+curl http://127.0.0.2:21001/cluster/metrics                                      # role, term, leader
 ```
 
-Then propose commands on the leader; they are applied on every node:
+What happens to workers:
 
-```bash
-curl -X POST http://127.0.0.1:21001/cluster/write -H 'Content-Type: application/json' \
-  -d '{"AddWorker": {"name": "w1", "num_threads": 4, "kind": {"Managed": {"owner": 2}}, "host": "127.0.0.2", "port": null}}'
-curl http://127.0.0.3:1337/hello          # proxied by node 3 to node 2's worker
-```
+- a worker whose process dies is closed and removed by its owner node,
+- a node shut down with Ctrl+C / SIGTERM closes and removes its own workers
+  through the cluster, so the others stop routing to them (if the cluster
+  can't commit within 10 s, e.g. without a quorum, the processes are just
+  stopped),
+- the decision engine runs on the leader only and proposes a change only when
+  the policy would actually change,
+- external workers are removed by the leader once drained.
 
 | Endpoint (internal port) | Purpose |
 | --- | --- |
-| `POST /cluster/init` | Initialize a cluster: no body = this node alone, or a list of `{node_id, raft_addr, http_addr}` |
-| `POST /cluster/add-learner` | Add a node as a learner (`{node_id, raft_addr, http_addr}`) |
+| `POST /cluster/join` | Add a node as a voter (`{node_id, raft_addr, http_addr}`); used by `--join` |
+| `POST /cluster/init` | Initialize a cluster from a list of `{node_id, raft_addr, http_addr}` (normally not needed) |
+| `POST /cluster/add-learner` | Add a node as a learner |
 | `POST /cluster/change-membership` | Set the voters, e.g. `[1, 2, 3]` |
 | `GET /cluster/metrics` | Raft view of this node: role, term, leader, applied log, membership |
 | `GET /cluster/state` | This node's copy of the replicated state |
 | `POST /cluster/write` | Propose a raw `Command` (JSON). On a follower: `421` with the leader in the body |
 | `POST /raft/*` | Raft RPCs between nodes (append, vote, pre-vote, snapshot, transfer-leader) |
 
-> **Current limitations (in progress):**
-> - Only `/cluster/write` goes through Raft. The TUI, `POST /strategy`, the
->   decision engine, the startup workers (`--workers`), pruning and shutdown
->   still change the local state directly, which makes a cluster node diverge.
->   Use `--workers 0` and `/cluster/write` in a cluster until those writes are
->   routed through the leader.
+> **Current limitations:**
 > - The Raft log is kept in memory: a restarted node has to rejoin under a new
->   node id.
-> - Without `/cluster/init` a node runs standalone, exactly as before.
+>   node id, and a cluster that loses all nodes starts from scratch.
+> - Workers of a node that crashed (not shut down) stay in the registry; they
+>   fail health checks and receive no traffic, but only that node would remove
+>   them. Remove them with `/cluster/write` (`CloseWorker`, then `RemoveWorker`).
+> - With a cluster of 2+ nodes, changes need a majority: while it's missing,
+>   proposals fail after 5 s (the TUI waits for that time).
 
 To use a worker binary from a different location, set `LB_WORKER_PATH`:
 

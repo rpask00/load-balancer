@@ -5,6 +5,8 @@
 //!   from other nodes (see [`super::network`]),
 //! - `POST /cluster/init`: make this node a one-node cluster (or the given
 //!   members),
+//! - `POST /cluster/join`: add a node as a voter in one step (used by
+//!   `--join`; on a follower: `421` with the leader),
 //! - `POST /cluster/add-learner`: replicate the log to a new node,
 //! - `POST /cluster/change-membership`: set the voters,
 //! - `GET  /cluster/metrics`: this node's Raft view (role, term, leader, ...),
@@ -51,6 +53,7 @@ pub fn router(app: AppState) -> Router {
         .route("/raft/snapshot", post(snapshot))
         .route("/raft/transfer-leader", post(transfer_leader))
         .route("/cluster/init", post(init))
+        .route("/cluster/join", post(join))
         .route("/cluster/add-learner", post(add_learner))
         .route("/cluster/change-membership", post(change_membership))
         .route("/cluster/metrics", get(metrics))
@@ -148,6 +151,31 @@ async fn init(State(app): State<AppState>, body: axum::body::Bytes) -> Response 
     }
 }
 
+/// Adds the node as a learner, waits until it has caught up, then makes it a
+/// voter. Idempotent for a node that is already a member.
+async fn join(State(app): State<AppState>, Json(node): Json<NodeAddr>) -> Response {
+    let info = node_info(node.raft_addr, node.http_addr);
+    if let Err(e) = app.raft.add_learner(node.node_id, info, true).await {
+        return client_write_error(e);
+    }
+
+    let change = ChangeMembers::<NodeId, NodeInfo>::AddVoterIds(BTreeSet::from([node.node_id]));
+    match app.raft.change_membership(change, false).await {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => client_write_error(e),
+    }
+}
+
+/// Like [`raft_error`], but "not the leader" becomes `421` with the leader.
+fn client_write_error(e: RaftError<C, ClientWriteError<C>>) -> Response {
+    match e {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => {
+            (StatusCode::MISDIRECTED_REQUEST, Json(forward)).into_response()
+        }
+        e => raft_error(e),
+    }
+}
+
 /// Blocks until the learner has caught up with the log.
 async fn add_learner(State(app): State<AppState>, Json(node): Json<NodeAddr>) -> Response {
     let info = node_info(node.raft_addr, node.http_addr);
@@ -187,9 +215,6 @@ async fn state(State(app): State<AppState>) -> Response {
 async fn write(State(app): State<AppState>, Json(command): Json<Command>) -> Response {
     match app.raft.client_write(command).await {
         Ok(response) => Json(response.data).into_response(),
-        Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
-            (StatusCode::MISDIRECTED_REQUEST, Json(forward)).into_response()
-        }
-        Err(e) => raft_error(e),
+        Err(e) => client_write_error(e),
     }
 }

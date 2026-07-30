@@ -31,6 +31,11 @@ pub struct NodeConfig {
     #[arg(long, default_value_t = 21001)]
     pub raft_port: u16,
 
+    /// Join the cluster reachable at this raft address (any member, e.g.
+    /// 127.0.0.1:21001) instead of starting a new one-node cluster
+    #[arg(long, value_name = "RAFT_ADDR")]
+    pub join: Option<SocketAddr>,
+
     /// Number of worker processes started at boot
     #[arg(long, default_value_t = 25)]
     pub workers: u16,

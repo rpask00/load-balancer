@@ -1,7 +1,8 @@
 //! HTTP front of a balancer node: the admin API and the reverse proxy.
 
 use crate::load_balancer::load_balancer::LoadBalancer;
-use crate::load_balancer::state::Command;
+use crate::load_balancer::state::{Command, CommandError};
+use crate::raft::proposer::Proposer;
 use crate::load_balancer::strategy::LoadBalancingPolicy;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -14,21 +15,27 @@ use std::sync::{Arc, RwLock};
 
 pub type SharedLoadBalancer = Arc<RwLock<LoadBalancer>>;
 
+#[derive(Clone)]
+pub struct ServerState {
+    pub load_balancer: SharedLoadBalancer,
+    pub proposer: Proposer,
+}
+
 /// `POST /strategy` is the admin endpoint; every other request (including
 /// other methods on `/strategy`) is proxied to a worker.
-pub fn router(load_balancer: SharedLoadBalancer) -> Router {
+pub fn router(state: ServerState) -> Router {
     Router::new()
         .route("/strategy", post(set_strategy).fallback(proxy))
         .fallback(proxy)
-        .with_state(load_balancer)
+        .with_state(state)
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, message.into()).into_response()
 }
 
-async fn proxy(State(load_balancer): State<SharedLoadBalancer>, req: Request) -> Response {
-    let selected = match load_balancer.read() {
+async fn proxy(State(state): State<ServerState>, req: Request) -> Response {
+    let selected = match state.load_balancer.read() {
         Ok(lb) => lb.strategy.select_worker(&lb.workers),
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
@@ -50,8 +57,9 @@ async fn proxy(State(load_balancer): State<SharedLoadBalancer>, req: Request) ->
 }
 
 /// Body: `{"strategy": "Round Robin" | "Least Connections" | "Least Load" | "Auto"}`.
-/// The Content-Type header isn't required.
-async fn set_strategy(State(load_balancer): State<SharedLoadBalancer>, body: Bytes) -> Response {
+/// The Content-Type header isn't required. The change goes through Raft, so
+/// it applies to the whole cluster (forwarded to the leader if needed).
+async fn set_strategy(State(state): State<ServerState>, body: Bytes) -> Response {
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
 
     let Some(name) = body["strategy"].as_str() else {
@@ -67,13 +75,13 @@ async fn set_strategy(State(load_balancer): State<SharedLoadBalancer>, body: Byt
         }
     };
 
-    let result = match load_balancer.write() {
-        Ok(mut lb) => lb.execute(command),
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-
-    match result {
+    match state.proposer.propose(command).await {
         Ok(_) => (StatusCode::OK, "ok").into_response(),
-        Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        // Rejected by the state machine.
+        Err(e) if e.downcast_ref::<CommandError>().is_some() => {
+            error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+        }
+        // No leader / cluster unavailable.
+        Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     }
 }

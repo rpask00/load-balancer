@@ -11,8 +11,9 @@ use load_balancer::load_balancer::decision_engine::DecisionEngine;
 use load_balancer::load_balancer::load_balancer::{self as lb, LoadBalancer};
 use load_balancer::load_balancer::state::Command;
 use load_balancer::load_balancer::strategy::LoadBalancingPolicy;
-use load_balancer::raft::{self, api::RaftApp};
-use load_balancer::server::{self, SharedLoadBalancer};
+use load_balancer::raft::proposer::Proposer;
+use load_balancer::raft::{self, api::NodeAddr, api::RaftApp};
+use load_balancer::server::{self, ServerState, SharedLoadBalancer};
 use load_balancer::tui::app::App;
 use load_balancer::tui::ui::draw;
 use log::LevelFilter;
@@ -77,16 +78,34 @@ async fn main() -> Result<()> {
         config.node_id
     );
 
-    spawn_initial_workers(&load_balancer, config.workers);
-    let prune_task = spawn_background_loops(&load_balancer);
+    let proposer = Proposer::new(config.node_id, raft.clone(), Arc::clone(&load_balancer))?;
+
+    // Without --join this node starts (or already is) a one-node cluster;
+    // with --join it asks an existing cluster to add it.
+    match config.join {
+        None => raft::bootstrap(&raft, config.node_id, raft_addr, http_addr).await?,
+        Some(target) => {
+            let me = NodeAddr {
+                node_id: config.node_id,
+                raft_addr,
+                http_addr,
+            };
+            task::spawn(raft::join(target, me));
+        }
+    }
+
+    spawn_initial_workers(&load_balancer, &proposer, config.workers);
+    let background = spawn_background_loops(&load_balancer, &proposer);
 
     let stop: Pin<Box<dyn Future<Output = ()> + Send>> = if config.headless {
         Box::pin(termination_signal())
     } else {
         let tui = std::thread::spawn({
             let load_balancer = Arc::clone(&load_balancer);
+            let proposer = proposer.clone();
+            let runtime = tokio::runtime::Handle::current();
             let label = format!("node {} @ {http_addr}", config.node_id);
-            move || run_tui(load_balancer, label)
+            move || run_tui(load_balancer, proposer, runtime, label)
         });
         Box::pin(async move {
             match task::spawn_blocking(move || tui.join()).await {
@@ -97,15 +116,21 @@ async fn main() -> Result<()> {
         })
     };
 
-    axum::serve(listener, server::router(Arc::clone(&load_balancer)))
+    let server_state = ServerState {
+        load_balancer: Arc::clone(&load_balancer),
+        proposer: proposer.clone(),
+    };
+    axum::serve(listener, server::router(server_state))
         .with_graceful_shutdown(stop)
         .await?;
 
     // `shutdown` drives pruning itself from here on.
-    prune_task.abort();
+    for task in background {
+        task.abort();
+    }
 
     println!("Waiting for workers to exit...");
-    if let Err(e) = lb::shutdown(&load_balancer).await {
+    if let Err(e) = lb::shutdown(&load_balancer, &proposer, Duration::from_secs(10)).await {
         eprintln!("Failed to shut down workers cleanly: {e}");
     }
 
@@ -161,37 +186,86 @@ async fn termination_signal() {
     log::info!("Termination signal received, shutting down");
 }
 
-fn spawn_initial_workers(load_balancer: &SharedLoadBalancer, count: u16) {
-    std::thread::spawn({
-        let load_balancer = Arc::clone(load_balancer);
-        move || {
-            for t in 0..count {
-                let num_threads: u8 = rand::random::<u8>() % 20 + 20;
+/// Proposes this node's demo workers once a leader is known. Each worker is
+/// owned by this node, so only this node starts its process; the others route
+/// to it.
+fn spawn_initial_workers(load_balancer: &SharedLoadBalancer, proposer: &Proposer, count: u16) {
+    if count == 0 {
+        return;
+    }
+    let load_balancer = Arc::clone(load_balancer);
+    let proposer = proposer.clone();
 
-                let mut load_balancer = load_balancer
-                    .write()
-                    .expect("Could not get write lock on load_balancer");
-                let command =
-                    load_balancer.add_managed_worker(format!("Worker {}", t + 1), num_threads, None);
-                if let Err(e) = load_balancer.execute(command) {
-                    log::error!("Failed to spawn worker: {e}");
-                }
+    task::spawn(async move {
+        if !proposer.wait_for_leader(Duration::from_secs(60)).await {
+            log::error!("No Raft leader; demo workers not started");
+            return;
+        }
+
+        for t in 0..count {
+            // Chosen before proposing: the log must carry it (apply is deterministic).
+            let num_threads: u8 = rand::random::<u8>() % 20 + 20;
+            let name = format!("Node {} worker {}", proposer.node_id(), t + 1);
+            let command = match load_balancer.read() {
+                Ok(lb) => lb.add_managed_worker(name, num_threads, None),
+                Err(_) => return,
+            };
+            if let Err(e) = proposer.propose(command).await {
+                log::error!("Failed to add worker: {e}");
             }
         }
     });
 }
 
-/// Pruning (tokio task, returned so it can be stopped), health check and the
-/// decision engine (own threads, blocking locks with short critical sections).
-fn spawn_background_loops(load_balancer: &SharedLoadBalancer) -> task::JoinHandle<()> {
+/// Background work:
+/// - pruning (closing/removing workers through Raft) every second,
+/// - the decision engine every 5 s, on the leader only, and only proposing
+///   when the policy would actually change (each proposal is a log entry),
+/// - the health check (own thread: TCP probes block).
+///
+/// Returns the async tasks so they can be stopped before shutdown.
+fn spawn_background_loops(
+    load_balancer: &SharedLoadBalancer,
+    proposer: &Proposer,
+) -> Vec<task::JoinHandle<()>> {
     let prune_task = task::spawn({
         let load_balancer = Arc::clone(load_balancer);
+        let proposer = proposer.clone();
         async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             loop {
                 interval.tick().await;
-                if let Err(e) = lb::prune_workers(&load_balancer).await {
+                if let Err(e) = lb::prune_workers(&load_balancer, &proposer).await {
                     log::error!("Pruning workers failed: {e}");
+                }
+            }
+        }
+    });
+
+    let decision_task = task::spawn({
+        let load_balancer = Arc::clone(load_balancer);
+        let proposer = proposer.clone();
+        let decision_engine: Box<dyn DecisionEngine> = Box::new(Engine1::default());
+        async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                if !proposer.is_leader() {
+                    continue;
+                }
+                let proposal = match load_balancer.read() {
+                    Ok(lb) => {
+                        let state = lb.state();
+                        let policy = decision_engine.decide(state);
+                        (state.auto_strategy && policy != state.policy).then_some(policy)
+                    }
+                    Err(_) => return,
+                };
+                if let Some(policy) = proposal {
+                    log::info!("Decision engine switches to {policy}");
+                    if let Err(e) = proposer.propose(Command::AutoStrategy(policy)).await {
+                        log::warn!("Decision engine proposal failed: {e}");
+                    }
                 }
             }
         }
@@ -208,38 +282,22 @@ fn spawn_background_loops(load_balancer: &SharedLoadBalancer) -> task::JoinHandl
         }
     });
 
-    std::thread::spawn({
-        let load_balancer = Arc::clone(load_balancer);
-        let decision_engine: Box<dyn DecisionEngine> = Box::new(Engine1::default());
-
-        move || loop {
-            sleep(Duration::from_secs(5));
-            match load_balancer.write() {
-                Ok(mut load_balancer) => {
-                    let policy = decision_engine.decide(load_balancer.state());
-                    if let Err(e) = load_balancer.execute(Command::AutoStrategy(policy)) {
-                        log::error!("Decision engine command failed: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Decision engine stopped: {e}");
-                    break;
-                }
-            }
-        }
-    });
-
-    prune_task
+    vec![prune_task, decision_task]
 }
 
-fn run_tui(load_balancer: SharedLoadBalancer, node_label: String) -> Result<()> {
+fn run_tui(
+    load_balancer: SharedLoadBalancer,
+    proposer: Proposer,
+    runtime: tokio::runtime::Handle,
+    node_label: String,
+) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(load_balancer, node_label);
+    let mut app = App::new(load_balancer, proposer, runtime, node_label);
 
     while !app.should_quit {
         terminal.draw(|f| draw(f, &mut app))?;

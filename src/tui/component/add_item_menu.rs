@@ -1,13 +1,10 @@
 use super::{ComponentAction, HandleEvent};
 use crate::load_balancer::load_balancer::LoadBalancer;
-use crate::load_balancer::state::{Command, CommandResponse, WorkerKind};
-use std::net::SocketAddr;
+use crate::load_balancer::state::{Command, WorkerKind};
 use crate::tui::models::InputField;
 use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::{
-    layout::{Position, Rect},
-    widgets::TableState,
-};
+use ratatui::layout::{Position, Rect};
+use std::net::SocketAddr;
 
 pub struct AddItemMenu {
     pub name: String,
@@ -41,23 +38,23 @@ impl AddItemMenu {
         Self::default()
     }
 
-    pub fn submit(&mut self, load_balancer: &mut LoadBalancer, table_state: &mut TableState) {
-        // "3005" -> worker process run by this node, "10.0.0.5:8080" -> external endpoint.
+    /// Builds the command from the form, or records why it can't.
+    /// "3005" -> worker process run by this node, "10.0.0.5:8080" -> external
+    /// endpoint.
+    pub fn command(&mut self, load_balancer: &LoadBalancer) -> Option<Command> {
         let target = match (self.port_str.parse::<u16>(), self.port_str.parse::<SocketAddr>()) {
             (Ok(port), _) => Ok(port),
             (_, Ok(addr)) => Err(addr),
             _ => {
-                self.port_error = true;
-                self.error = Some("expected a port or ip:port".into());
-                return;
+                self.fail("expected a port or ip:port");
+                return None;
             }
         };
 
         if self.name.is_empty() {
             // Keep the popup open until a name is entered.
-            self.port_error = true;
-            self.error = Some("name is required".into());
-            return;
+            self.fail("name is required");
+            return None;
         }
 
         let command = match target {
@@ -71,19 +68,12 @@ impl AddItemMenu {
             },
         };
 
-        match load_balancer.execute(command) {
-            Ok(CommandResponse::WorkerAdded { id, .. }) => {
-                self.port_error = false;
-                self.error = None;
-                let row = load_balancer.workers.iter().position(|w| w.id == id);
-                table_state.select(row);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                self.port_error = true;
-                self.error = Some(e.to_string());
-            }
-        }
+        Some(command)
+    }
+
+    pub fn fail(&mut self, message: impl Into<String>) {
+        self.port_error = true;
+        self.error = Some(message.into());
     }
 }
 

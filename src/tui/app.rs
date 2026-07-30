@@ -1,5 +1,6 @@
 use crate::load_balancer::load_balancer::LoadBalancer;
-use crate::load_balancer::state::Command;
+use crate::load_balancer::state::{Command, CommandResponse};
+use crate::raft::proposer::Proposer;
 use crate::tui::component::{
     add_item_menu::AddItemMenu, main_menu::MainMenu, mode_select_menu::ModeSelectMenu,
     ComponentAction, HandleEvent,
@@ -12,11 +13,16 @@ use ratatui::{
     widgets::TableState,
 };
 use std::sync::{Arc, RwLock};
+use tokio::runtime::Handle;
 
 pub struct App {
     // app state vars
     pub table_state: TableState,
     pub load_balancer: Arc<RwLock<LoadBalancer>>,
+    /// Every change goes through Raft; `runtime` runs the proposal from this
+    /// (non-async) UI thread.
+    proposer: Proposer,
+    runtime: Handle,
     pub should_quit: bool,
     /// Shown in the header, e.g. "node 1 @ 127.0.0.1:1337".
     pub node_label: String,
@@ -28,8 +34,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(load_balancer: Arc<RwLock<LoadBalancer>>, node_label: String) -> Self {
+    pub fn new(
+        load_balancer: Arc<RwLock<LoadBalancer>>,
+        proposer: Proposer,
+        runtime: Handle,
+        node_label: String,
+    ) -> Self {
         Self {
+            proposer,
+            runtime,
             node_label,
             table_state: TableState::default().with_selected(Some(0)),
             should_quit: false,
@@ -49,30 +62,53 @@ impl App {
         self.add_item_menu = None;
     }
 
+    /// Proposes a change and waits until the cluster applied it. Blocks the
+    /// UI for that time (normally milliseconds; during an election up to the
+    /// proposal timeout). The load balancer lock must not be held here.
+    fn propose(&self, command: Command) -> color_eyre::Result<CommandResponse> {
+        self.runtime.block_on(self.proposer.propose(command))
+    }
+
     pub fn submit_adding(&mut self) {
-        let mut load_balancer = self
-            .load_balancer
-            .write()
-            .expect("Failed to lock load balancer for writing");
+        let Some(menu) = &mut self.add_item_menu else {
+            return;
+        };
 
-        if let Some(menu) = &mut self.add_item_menu {
-            menu.submit(&mut load_balancer, &mut self.table_state);
-            drop(load_balancer);
+        let command = {
+            let load_balancer = self
+                .load_balancer
+                .read()
+                .expect("Failed to lock load balancer for reading");
+            menu.command(&load_balancer)
+        };
+        let Some(command) = command else {
+            return;
+        };
 
-            if !menu.port_error {
+        match self.runtime.block_on(self.proposer.propose(command)) {
+            Ok(CommandResponse::WorkerAdded { id, .. }) => {
+                let row = self
+                    .load_balancer
+                    .read()
+                    .ok()
+                    .and_then(|lb| lb.workers.iter().position(|w| w.id == id));
+                self.table_state.select(row);
                 self.cancel_adding();
             }
+            Ok(_) => self.cancel_adding(),
+            Err(e) => menu.fail(e.to_string()),
         }
     }
 
     pub fn delete_at(&mut self, index: usize) {
-        let mut load_balancer = self
+        let id = self
             .load_balancer
-            .write()
-            .expect("Failed to lock load balancer for writing");
+            .read()
+            .ok()
+            .and_then(|lb| lb.workers.get(index).map(|w| w.id));
 
-        if let Some(id) = load_balancer.workers.get(index).map(|w| w.id) {
-            if let Err(e) = load_balancer.execute(Command::CloseWorker(id)) {
+        if let Some(id) = id {
+            if let Err(e) = self.propose(Command::CloseWorker(id)) {
                 log::error!("Failed to close worker {id}: {e}");
             }
         }
@@ -102,16 +138,11 @@ impl App {
 
     pub fn confirm_mode_selection(&mut self) {
         if let Some(menu) = self.mode_selector_menu.take() {
-            let mut load_balancer = self
-                .load_balancer
-                .write()
-                .expect("Failed to lock load balancer for writing");
-
             let command = match menu.selected() {
                 Some(policy) => Command::SetStrategy(policy),
                 None => Command::EnableAutoStrategy,
             };
-            if let Err(e) = load_balancer.execute(command) {
+            if let Err(e) = self.propose(command) {
                 log::error!("Failed to change strategy: {e}");
             }
         }
