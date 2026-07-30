@@ -1,5 +1,6 @@
 use super::{ComponentAction, HandleEvent};
 use crate::load_balancer::load_balancer::LoadBalancer;
+use crate::load_balancer::state::{Command, CommandResponse};
 use crate::tui::models::InputField;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -12,6 +13,8 @@ pub struct AddItemMenu {
     pub port_str: String,
     pub focused: InputField,
     pub port_error: bool,
+    /// Why the last submit failed, shown next to the port field.
+    pub error: Option<String>,
     pub popup_area: Option<Rect>,
     pub name_input_area: Option<Rect>,
     pub port_input_area: Option<Rect>,
@@ -24,6 +27,7 @@ impl Default for AddItemMenu {
             port_str: String::new(),
             focused: InputField::Name,
             port_error: false,
+            error: None,
             popup_area: None,
             name_input_area: None,
             port_input_area: None,
@@ -37,19 +41,36 @@ impl AddItemMenu {
     }
 
     pub fn submit(&mut self, load_balancer: &mut LoadBalancer, table_state: &mut TableState) {
-        let port = self.port_str.parse::<u16>();
-        self.port_error = port.is_err();
+        let Ok(port) = self.port_str.parse::<u16>() else {
+            self.port_error = true;
+            self.error = None;
+            return;
+        };
 
-        if let Ok(port) = port {
-            if self.name.is_empty() {
-                return;
-            };
+        if self.name.is_empty() {
+            // Keep the popup open until a name is entered.
+            self.port_error = true;
+            self.error = Some("name is required".into());
+            return;
+        }
 
-            if load_balancer
-                .spawn_worker(1, self.name.clone(), Some(port))
-                .is_ok()
-            {
-                table_state.select(Some(load_balancer.workers.len() - 1));
+        let command = Command::AddWorker {
+            name: self.name.clone(),
+            num_threads: 1,
+            port: Some(port),
+        };
+
+        match load_balancer.execute(command) {
+            Ok(CommandResponse::WorkerAdded { id, .. }) => {
+                self.port_error = false;
+                self.error = None;
+                let row = load_balancer.workers.iter().position(|w| w.id == id);
+                table_state.select(row);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.port_error = true;
+                self.error = Some(e.to_string());
             }
         }
     }

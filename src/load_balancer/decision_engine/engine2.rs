@@ -8,8 +8,8 @@ pub struct Engine2 {
 impl Default for Engine2 {
     fn default() -> Self {
         Self {
-            rules: vec![Box::new(|lb_lock| {
-                if lb_lock.workers.len() <= 3 {
+            rules: vec![Box::new(|state| {
+                if state.active_workers().count() <= 3 {
                     Some(LoadBalancingPolicy::LeastConnections)
                 } else {
                     Some(LoadBalancingPolicy::RoundRobin)

@@ -1,4 +1,5 @@
 use crate::load_balancer::load_balancer::LoadBalancer;
+use crate::load_balancer::state::Command;
 use crate::tui::component::{
     add_item_menu::AddItemMenu, main_menu::MainMenu, mode_select_menu::ModeSelectMenu,
     ComponentAction, HandleEvent,
@@ -67,7 +68,11 @@ impl App {
             .write()
             .expect("Failed to lock load balancer for writing");
 
-        load_balancer.close_worker(index);
+        if let Some(id) = load_balancer.workers.get(index).map(|w| w.id) {
+            if let Err(e) = load_balancer.execute(Command::CloseWorker(id)) {
+                log::error!("Failed to close worker {id}: {e}");
+            }
+        }
     }
 
     pub fn delete_selected(&mut self) {
@@ -86,7 +91,7 @@ impl App {
 
     pub fn open_mode_select(&mut self) {
         let menu = match self.load_balancer.read() {
-            Ok(lb) => ModeSelectMenu::new(&lb.strategy.policy(), lb.auto_strategy),
+            Ok(lb) => ModeSelectMenu::new(&lb.state().policy, lb.state().auto_strategy),
             Err(_) => return,
         };
         self.mode_selector_menu = Some(menu);
@@ -99,11 +104,12 @@ impl App {
                 .write()
                 .expect("Failed to lock load balancer for writing");
 
-            match menu.selected() {
-                Some(policy) => {
-                    let _ = load_balancer.set_strategy(policy);
-                }
-                None => load_balancer.enable_auto_strategy(),
+            let command = match menu.selected() {
+                Some(policy) => Command::SetStrategy(policy),
+                None => Command::EnableAutoStrategy,
+            };
+            if let Err(e) = load_balancer.execute(command) {
+                log::error!("Failed to change strategy: {e}");
             }
         }
     }

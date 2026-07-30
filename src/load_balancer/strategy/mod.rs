@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use crate::load_balancer::strategy::least_connection::LeastConnectionStrategy;
 use crate::load_balancer::strategy::least_load::LeastLoadStrategy;
@@ -15,7 +16,9 @@ pub trait LoadBalancingStrategy: Send + Sync {
     fn select_worker(&self, workers: &[Arc<Worker>]) -> Result<Arc<Worker>>;
 }
 
-#[derive(Display, EnumString, EnumIter, IntoStaticStr, Clone, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Display, EnumString, EnumIter, IntoStaticStr, Clone, PartialEq, Eq, Hash, Serialize, Deserialize,
+)]
 pub enum LoadBalancingPolicy {
     #[strum(serialize = "Round Robin")]
     RoundRobin,

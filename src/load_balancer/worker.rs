@@ -1,3 +1,4 @@
+use crate::load_balancer::state::WorkerId;
 use crate::load_balancer::BoxBodyResponse;
 use color_eyre::eyre::eyre;
 use http_body_util::BodyExt;
@@ -14,6 +15,7 @@ use strum::Display;
 use tokio::task::spawn_blocking;
 
 pub struct Worker {
+    pub id: WorkerId,
     pub name: String,
     pub status: RwLock<WorkerStatus>,
     pub port: u16,
@@ -32,7 +34,12 @@ pub enum WorkerStatus {
 }
 
 impl Worker {
-    pub fn new(name: String, port: u16, num_threads: u8) -> color_eyre::Result<Self> {
+    pub fn new(
+        id: WorkerId,
+        name: String,
+        port: u16,
+        num_threads: u8,
+    ) -> color_eyre::Result<Self> {
         let connector = HttpConnector::new();
         let client = Client::builder(TokioExecutor::new()).build(connector);
 
@@ -54,6 +61,7 @@ impl Worker {
             .spawn()?;
 
         Ok(Worker {
+            id,
             port,
             name,
             num_threads,
@@ -76,6 +84,13 @@ impl Worker {
         let mut status_guard = self.status.write().map_err(|e| eyre!(e.to_string()))?;
         *status_guard = status;
         Ok(())
+    }
+
+    pub fn status(&self) -> WorkerStatus {
+        self.status
+            .read()
+            .map(|status| *status)
+            .unwrap_or(WorkerStatus::Unknown)
     }
 
     pub fn is_running(&self) -> bool {

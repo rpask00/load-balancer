@@ -48,8 +48,8 @@ fn render_header(f: &mut Frame, area: Rect, app: &mut App) {
     app.main_menu.options_button_area = Some(header_layout[4]);
 
     let current_mode = match app.load_balancer.read() {
-        Ok(lb) if lb.auto_strategy => format!("{} (auto)", lb.strategy.policy()),
-        Ok(lb) => lb.strategy.policy().to_string(),
+        Ok(lb) if lb.state().auto_strategy => format!("{} (auto)", lb.state().policy),
+        Ok(lb) => lb.state().policy.to_string(),
         Err(_) => String::from(""),
     };
 
@@ -199,7 +199,11 @@ fn render_add_popup(f: &mut Frame, area: Rect, app: &mut App) {
         } else {
             Style::default()
         };
-        let port_label = Paragraph::new("Port:").style(port_style);
+        let port_label = match &menu.error {
+            Some(error) if menu.port_error => Paragraph::new(format!("Port: {error}")),
+            _ => Paragraph::new("Port:"),
+        }
+        .style(port_style);
         let port_input = Paragraph::new(menu.port_str.as_str())
             .block(Block::default().borders(Borders::ALL))
             .style(port_style);

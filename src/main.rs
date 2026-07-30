@@ -14,6 +14,7 @@ use load_balancer::config::PORT;
 use load_balancer::load_balancer::decision_engine::engine1::Engine1;
 use load_balancer::load_balancer::decision_engine::DecisionEngine;
 use load_balancer::load_balancer::load_balancer::{self as lb, LoadBalancer};
+use load_balancer::load_balancer::state::Command;
 use load_balancer::load_balancer::strategy::LoadBalancingPolicy;
 use load_balancer::tui::app::App;
 use load_balancer::tui::ui::draw;
@@ -70,14 +71,16 @@ async fn set_strategy_handler(
         .as_str()
         .ok_or(eyre!("Strategy not found in request body!"))?;
 
-    let mut load_balancer = load_balancer.write().map_err(|e| eyre!(e.to_string()))?;
-
-    if strategy_name.eq_ignore_ascii_case("auto") {
-        load_balancer.enable_auto_strategy();
+    let command = if strategy_name.eq_ignore_ascii_case("auto") {
+        Command::EnableAutoStrategy
     } else {
-        load_balancer.set_strategy(LoadBalancingPolicy::from_str(strategy_name)?)?;
-    }
-    drop(load_balancer);
+        Command::SetStrategy(LoadBalancingPolicy::from_str(strategy_name)?)
+    };
+
+    load_balancer
+        .write()
+        .map_err(|e| eyre!(e.to_string()))?
+        .execute(command)?;
 
     Ok(Response::builder().status(200).body(
         Full::new(Bytes::from("ok"))
@@ -111,7 +114,11 @@ async fn main() -> io::Result<()> {
                 if let Err(e) = load_balancer
                     .write()
                     .expect("Could not get write lock on load_balancer")
-                    .spawn_worker(num_threads, format!("Worker {}", t + 1), None)
+                    .execute(Command::AddWorker {
+                        name: format!("Worker {}", t + 1),
+                        num_threads,
+                        port: None,
+                    })
                 {
                     log::error!("Failed to spawn worker: {e}");
                 }
@@ -152,7 +159,7 @@ async fn main() -> io::Result<()> {
         }
     });
 
-    task::spawn({
+    let prune_task = task::spawn({
         let load_balancer = Arc::clone(&load_balancer);
         async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -186,7 +193,12 @@ async fn main() -> io::Result<()> {
         move || loop {
             sleep(Duration::from_secs(5));
             match load_balancer.write() {
-                Ok(mut load_balancer) => decision_engine.select_strategy(&mut load_balancer),
+                Ok(mut load_balancer) => {
+                    let policy = decision_engine.decide(load_balancer.state());
+                    if let Err(e) = load_balancer.execute(Command::AutoStrategy(policy)) {
+                        log::error!("Decision engine command failed: {e}");
+                    }
+                }
                 Err(e) => {
                     log::error!("Decision engine stopped: {e}");
                     break;
@@ -221,6 +233,8 @@ async fn main() -> io::Result<()> {
             _ = &mut tui_done => break,
         }
     }
+
+    prune_task.abort();
 
     println!("Waiting for workers to exit...");
     if let Err(e) = lb::shutdown(&load_balancer).await {
