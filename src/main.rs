@@ -10,7 +10,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1;
 use hyper::{body::Incoming, service::service_fn, Method, Request, Response};
 use hyper_util::rt::TokioIo;
-use load_balancer::config::PORT;
+use load_balancer::config::{NODE_HOST, NODE_ID, PORT};
 use load_balancer::load_balancer::decision_engine::engine1::Engine1;
 use load_balancer::load_balancer::decision_engine::DecisionEngine;
 use load_balancer::load_balancer::load_balancer::{self as lb, LoadBalancer};
@@ -46,8 +46,7 @@ async fn handle(
                     .expect("Could not get read lock on load_balancer");
 
                 let worker = lb_lock.strategy.select_worker(&lb_lock.workers)?;
-                let req =
-                    lb_lock.prepare_request(format!("http://localhost:{}", worker.port), req)?;
+                let req = lb_lock.prepare_request(format!("http://{}", worker.addr), req)?;
                 (worker, req)
             };
 
@@ -101,7 +100,8 @@ async fn main() -> io::Result<()> {
     let default_strategy = LoadBalancingPolicy::LeastConnections;
 
     let load_balancer = Arc::new(RwLock::new(
-        LoadBalancer::new(default_strategy).expect("failed to create load balancer"),
+        LoadBalancer::new(NODE_ID, NODE_HOST, default_strategy)
+            .expect("failed to create load balancer"),
     ));
 
     let _ = std::thread::spawn({
@@ -111,14 +111,12 @@ async fn main() -> io::Result<()> {
                 // sleep(Duration::from_secs(1));
                 let num_threads: u8 = rand::random::<u8>() % 20 + 20;
 
-                if let Err(e) = load_balancer
+                let mut load_balancer = load_balancer
                     .write()
-                    .expect("Could not get write lock on load_balancer")
-                    .execute(Command::AddWorker {
-                        name: format!("Worker {}", t + 1),
-                        num_threads,
-                        port: None,
-                    })
+                    .expect("Could not get write lock on load_balancer");
+                let command =
+                    load_balancer.add_managed_worker(format!("Worker {}", t + 1), num_threads, None);
+                if let Err(e) = load_balancer.execute(command)
                 {
                     log::error!("Failed to spawn worker: {e}");
                 }
@@ -175,12 +173,9 @@ async fn main() -> io::Result<()> {
     let _ = std::thread::spawn({
         let load_balancer = Arc::clone(&load_balancer);
         move || loop {
-            match load_balancer.read() {
-                Ok(load_balancer) => load_balancer.health_check(),
-                Err(e) => {
-                    log::error!("Health check stopped: {e}");
-                    break;
-                }
+            if let Err(e) = lb::health_check(&load_balancer) {
+                log::error!("Health check stopped: {e}");
+                break;
             }
             sleep(Duration::from_secs(5));
         }

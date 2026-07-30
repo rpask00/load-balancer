@@ -66,7 +66,7 @@ server, the TUI thread, and the background loops all coordinate through.
 | Path | Responsibility |
 | --- | --- |
 | `src/main.rs` | Entry point. Boots the HTTP server, TUI, and background loops (health check, pruning, auto-strategy). |
-| `src/config.rs` | Static config: listen port, first worker port, max worker count. |
+| `src/config.rs` | Static config: listen port, worker port range, node id and host. |
 | `src/load_balancer/load_balancer.rs` | Core `LoadBalancer`: worker pool, port pool, request preparation, strategy management, lifecycle. |
 | `src/load_balancer/worker.rs` | `Worker`: spawns/manages an `lb_worker` child process, proxies requests, tracks status. |
 | `src/load_balancer/strategy/` | `LoadBalancingStrategy` trait, `LoadBalancingPolicy` enum, `StrategyRegistry`, and the three strategy implementations. |
@@ -86,12 +86,21 @@ This crate produces three binaries:
 
 ## How it works
 
-1. **Workers as child processes.** Each `Worker` launches the `lb_worker`
-   binary (looked up next to the running executable, or at `LB_WORKER_PATH`)
-   with `--port` and `--num-threads`. The worker is a
-   small `axum` server that echoes the method/path it received and sleeps for a
-   random interval to simulate work. The balancer talks to it over HTTP and
-   shuts it down by writing `shutdown\n` to its stdin.
+1. **Workers.** Every worker is an HTTP endpoint (`ip:port`) and is one of two
+   kinds:
+   - **Managed** — an `lb_worker` process owned by one balancer node. Only the
+     owner starts it (the binary is looked up next to the running executable,
+     or at `LB_WORKER_PATH`, and gets `--host`, `--port`, `--num-threads`) and
+     stops it by writing `shutdown\n` to its stdin. `lb_worker` is a small
+     `axum` server that echoes the method/path it received and sleeps for a
+     random interval to simulate work.
+   - **External** — an endpoint started by someone else. The balancer only
+     routes to it and probes it over TCP; it is never started or stopped, and
+     it stays registered when the balancer exits.
+
+   A managed process that dies is removed automatically. An unreachable
+   external worker is marked `NotResponding`, skipped by the strategies, and
+   comes back once it is reachable again.
 2. **Request handling.** For each incoming request, `handle()` reads the shared
    state, asks the active strategy to `select_worker()`, rewrites the URI to
    point at the chosen worker's port, and proxies the request through.
@@ -196,8 +205,11 @@ Or change it from the TUI (see below).
 | `q` / `Esc` | Quit |
 | Mouse click | Select a row, press a button, or open the options menu |
 
-**Add-worker popup:** type a name, `Tab` to switch to the port field, type a
-numeric port, `Enter` to submit, `Esc` to cancel.
+**Add-worker popup:** type a name, `Tab` to switch to the address field, then
+either a port (e.g. `3100`, starts a local `lb_worker` process) or `ip:port`
+(e.g. `127.0.0.1:8080`, registers an external endpoint). `Enter` submits, `Esc`
+cancels. The table's *Type* column shows `local`, `external`, or `node N` for
+processes run by another node.
 
 **Options / mode menu:** opens the strategy selector so you can switch between
 Round Robin / Least Connections / Least Load, or back to Auto.
@@ -210,7 +222,9 @@ Defaults live in `src/config.rs`:
 | --- | --- | --- |
 | `PORT` | `1337` | Port the balancer listens on |
 | `FIRST_WORKER_PORT` | `3000` | First port assigned to spawned workers |
-| `MAX_WORKERS_COUNT` | `1000` | Size of the worker port pool |
+| `MAX_WORKERS_COUNT` | `1000` | Size of the worker port range |
+| `NODE_ID` | `1` | Id of this balancer node (owner of the workers it starts) |
+| `NODE_HOST` | `127.0.0.1` | Address this node's worker processes listen on |
 
 Logs are written to `tui.log` in the working directory (the TUI takes over the
 terminal, so logging goes to a file).

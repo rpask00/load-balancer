@@ -1,5 +1,5 @@
 use crate::load_balancer::state::{
-    Command, CommandResponse, LbState, WorkerId, WorkerLifecycle,
+    Command, CommandResponse, LbState, NodeId, WorkerId, WorkerKind, WorkerLifecycle, WorkerSpec,
 };
 use crate::load_balancer::strategy::{
     LoadBalancingPolicy, LoadBalancingStrategy, StrategyRegistry,
@@ -10,10 +10,15 @@ use color_eyre::eyre::eyre;
 use hyper::body::Incoming;
 use std::collections::BTreeMap;
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::net::IpAddr;
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 pub struct LoadBalancer {
+    /// This node. Only managed workers owned by it get a local process.
+    node_id: NodeId,
+    /// Address managed workers of this node listen on.
+    node_host: IpAddr,
     state: LbState,
     pub workers: Vec<Arc<Worker>>,
     pub strategy: Box<dyn LoadBalancingStrategy>,
@@ -22,7 +27,11 @@ pub struct LoadBalancer {
 }
 
 impl LoadBalancer {
-    pub fn new(policy: LoadBalancingPolicy) -> color_eyre::Result<Self> {
+    pub fn new(
+        node_id: NodeId,
+        node_host: IpAddr,
+        policy: LoadBalancingPolicy,
+    ) -> color_eyre::Result<Self> {
         let strategy_registry = StrategyRegistry::default();
 
         let strategy = strategy_registry
@@ -30,6 +39,8 @@ impl LoadBalancer {
             .ok_or_else(|| eyre!("Failed to initialize load balancing strategy!"))?;
 
         Ok(LoadBalancer {
+            node_id,
+            node_host,
             state: LbState::new(policy),
             workers: vec![],
             strategy,
@@ -40,6 +51,25 @@ impl LoadBalancer {
 
     pub fn state(&self) -> &LbState {
         &self.state
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    /// Command that adds a worker process run by this node.
+    pub fn add_managed_worker(&self, name: String, num_threads: u8, port: Option<u16>) -> Command {
+        Command::AddWorker {
+            name,
+            num_threads,
+            kind: WorkerKind::Managed { owner: self.node_id },
+            host: self.node_host,
+            port,
+        }
+    }
+
+    fn owns(&self, spec: &WorkerSpec) -> bool {
+        spec.is_owned_by(self.node_id)
     }
 
     pub fn execute(&mut self, command: Command) -> color_eyre::Result<CommandResponse> {
@@ -78,7 +108,7 @@ impl LoadBalancer {
         for (&id, spec) in &self.state.workers {
             let worker = match current.remove(&id) {
                 Some(worker) => worker,
-                None => match Worker::new(id, spec.name.clone(), spec.port, spec.num_threads) {
+                None => match Worker::new(id, spec, spec.is_owned_by(self.node_id)) {
                     Ok(worker) => Arc::new(worker),
                     Err(e) => {
                         failures.push((id, e));
@@ -95,7 +125,8 @@ impl LoadBalancer {
         }
 
         for worker in current.into_values() {
-            if worker.status() != WorkerStatus::Closed {
+            // Without a local process there is nothing to stop.
+            if worker.has_process() && worker.status() != WorkerStatus::Closed {
                 let _ = worker.close();
                 self.retiring.push(worker);
             }
@@ -129,17 +160,14 @@ impl LoadBalancer {
         Ok(new_req)
     }
 
-    pub fn health_check(&self) {
-        for worker in &self.workers {
-            worker.health_check();
-        }
-    }
-
+    /// Workers this node should finish now: draining, idle, and either run by
+    /// this node or external. Draining workers of other nodes are left to
+    /// their owner. A local process that died is moved to `Draining` first.
     fn take_finished_workers(&mut self) -> Vec<Arc<Worker>> {
         let dead: Vec<WorkerId> = self
             .workers
             .iter()
-            .filter(|w| w.status() == WorkerStatus::NotResponding)
+            .filter(|w| w.has_process() && w.status() == WorkerStatus::NotResponding)
             .filter(|w| {
                 self.state
                     .workers
@@ -164,10 +192,10 @@ impl LoadBalancer {
                 .iter()
                 .filter(|w| Arc::strong_count(w) == 1)
                 .filter(|w| {
-                    self.state
-                        .workers
-                        .get(&w.id)
-                        .is_some_and(|spec| spec.lifecycle == WorkerLifecycle::Draining)
+                    self.state.workers.get(&w.id).is_some_and(|spec| {
+                        spec.lifecycle == WorkerLifecycle::Draining
+                            && (self.owns(spec) || spec.kind == WorkerKind::External)
+                    })
                 })
                 .cloned(),
         );
@@ -175,13 +203,32 @@ impl LoadBalancer {
         finished
     }
 
-    fn is_empty(&self) -> bool {
-        self.state.workers.is_empty() && self.retiring.is_empty()
+    fn has_local_processes(&self) -> bool {
+        self.state.workers.values().any(|spec| self.owns(spec)) || !self.retiring.is_empty()
     }
 }
 
 fn lock_err<E: std::fmt::Display>(e: E) -> color_eyre::Report {
     eyre!("load balancer lock poisoned: {e}")
+}
+
+/// Runs every worker's health check without holding the lock during the
+/// (possibly slow) probes. Weak references keep the connection counts
+/// (`Arc::strong_count`) used by the strategies undisturbed.
+pub fn health_check(load_balancer: &RwLock<LoadBalancer>) -> color_eyre::Result<()> {
+    let workers: Vec<Weak<Worker>> = load_balancer
+        .read()
+        .map_err(lock_err)?
+        .workers
+        .iter()
+        .map(Arc::downgrade)
+        .collect();
+
+    for worker in workers.iter().filter_map(Weak::upgrade) {
+        worker.health_check();
+    }
+
+    Ok(())
 }
 
 pub async fn prune_workers(load_balancer: &RwLock<LoadBalancer>) -> color_eyre::Result<()> {
@@ -206,12 +253,15 @@ pub async fn prune_workers(load_balancer: &RwLock<LoadBalancer>) -> color_eyre::
     Ok(())
 }
 
+/// Stops the worker processes run by this node and waits until they exit.
+/// External workers and workers of other nodes stay registered.
 pub async fn shutdown(load_balancer: &RwLock<LoadBalancer>) -> color_eyre::Result<()> {
     {
         let mut load_balancer = load_balancer.write().map_err(lock_err)?;
         let active: Vec<WorkerId> = load_balancer
             .state()
             .active_workers()
+            .filter(|(_, spec)| load_balancer.owns(spec))
             .map(|(&id, _)| id)
             .collect();
         for id in active {
@@ -222,10 +272,69 @@ pub async fn shutdown(load_balancer: &RwLock<LoadBalancer>) -> color_eyre::Resul
     loop {
         prune_workers(load_balancer).await?;
 
-        if load_balancer.read().map_err(lock_err)?.is_empty() {
+        if !load_balancer.read().map_err(lock_err)?.has_local_processes() {
             return Ok(());
         }
 
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    const ME: NodeId = 1;
+    const OTHER: NodeId = 2;
+    const HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    fn add(lb: &mut LoadBalancer, kind: WorkerKind, port: u16) -> WorkerId {
+        match lb.execute(Command::AddWorker {
+            name: "w".into(),
+            num_threads: 2,
+            kind,
+            host: HOST,
+            port: Some(port),
+        }) {
+            Ok(CommandResponse::WorkerAdded { id, .. }) => id,
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    fn balancer_with_foreign_workers() -> (LoadBalancer, WorkerId, WorkerId) {
+        let mut lb = LoadBalancer::new(ME, HOST, LoadBalancingPolicy::RoundRobin).unwrap();
+        let remote = add(&mut lb, WorkerKind::Managed { owner: OTHER }, 5001);
+        let external = add(&mut lb, WorkerKind::External, 5002);
+        (lb, remote, external)
+    }
+
+    #[test]
+    fn only_owned_workers_get_a_local_process() {
+        let (lb, _, _) = balancer_with_foreign_workers();
+        assert_eq!(lb.workers.len(), 2);
+        assert!(lb.workers.iter().all(|w| !w.has_process()));
+    }
+
+    #[test]
+    fn draining_workers_of_other_nodes_are_left_to_their_owner() {
+        let (mut lb, remote, external) = balancer_with_foreign_workers();
+        lb.execute(Command::CloseWorker(remote)).unwrap();
+        lb.execute(Command::CloseWorker(external)).unwrap();
+
+        let finished: Vec<WorkerId> = lb.take_finished_workers().iter().map(|w| w.id).collect();
+        assert_eq!(finished, vec![external]);
+        // Both stop receiving traffic.
+        assert!(lb.workers.iter().all(|w| !w.is_running()));
+    }
+
+    #[tokio::test]
+    async fn shutdown_keeps_foreign_workers_registered() {
+        let (lb, _, _) = balancer_with_foreign_workers();
+        let lb = RwLock::new(lb);
+
+        shutdown(&lb).await.unwrap();
+
+        assert_eq!(lb.read().unwrap().state().active_workers().count(), 2);
     }
 }

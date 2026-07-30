@@ -1,6 +1,7 @@
 use crate::tui::app::App;
 use std::sync::Arc;
 
+use crate::load_balancer::state::WorkerKind;
 use crate::load_balancer::worker::WorkerStatus;
 use ratatui::text::{Line, Span};
 use ratatui::{
@@ -100,16 +101,17 @@ fn connection_bar(connections: usize, capacity: u8) -> Cell<'static> {
 fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
     app.main_menu.table_area = Some(area);
 
-    let header = Row::new(["Port", "Threads", "Status", "Load"])
+    let header = Row::new(["Address", "Type", "Threads", "Status", "Load"])
         .style(Style::default().fg(Color::Yellow).bold())
         .bottom_margin(1)
         .top_margin(1);
 
-    let workers = &app
+    let load_balancer = app
         .load_balancer
         .read()
-        .expect("Failed to lock load balancer for reading")
-        .workers;
+        .expect("Failed to lock load balancer for reading");
+    let node_id = load_balancer.node_id();
+    let workers = &load_balancer.workers;
 
     let rows: Vec<Row> = workers
         .iter()
@@ -119,8 +121,15 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
                 Err(_) => WorkerStatus::Unknown,
             };
 
+            let kind = match worker.kind {
+                WorkerKind::Managed { owner } if owner == node_id => "local".to_string(),
+                WorkerKind::Managed { owner } => format!("node {owner}"),
+                WorkerKind::External => "external".to_string(),
+            };
+
             Row::new(vec![
-                Cell::from(worker.port.to_string()),
+                Cell::from(worker.addr.to_string()),
+                Cell::from(kind),
                 Cell::from(worker.num_threads.to_string()),
                 Cell::from(status.to_string()),
                 connection_bar(Arc::strong_count(worker) - 1, worker.num_threads),
@@ -132,10 +141,11 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
         .collect();
 
     let widths = [
+        Constraint::Percentage(14),
+        Constraint::Percentage(8),
+        Constraint::Percentage(7),
         Constraint::Percentage(10),
-        Constraint::Percentage(10),
-        Constraint::Percentage(10),
-        Constraint::Percentage(65),
+        Constraint::Percentage(56),
         Constraint::Percentage(5),
     ];
 
@@ -200,8 +210,8 @@ fn render_add_popup(f: &mut Frame, area: Rect, app: &mut App) {
             Style::default()
         };
         let port_label = match &menu.error {
-            Some(error) if menu.port_error => Paragraph::new(format!("Port: {error}")),
-            _ => Paragraph::new("Port:"),
+            Some(error) if menu.port_error => Paragraph::new(format!("Port or ip:port: {error}")),
+            _ => Paragraph::new("Port (local process) or ip:port (external):"),
         }
         .style(port_style);
         let port_input = Paragraph::new(menu.port_str.as_str())

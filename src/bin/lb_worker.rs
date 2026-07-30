@@ -3,13 +3,20 @@ use axum::{
     Router,
 };
 use clap::Parser;
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 use tokio::net::TcpListener;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser)]
 struct Args {
+    /// Address to listen on
+    #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+    host: IpAddr,
+
     /// Port to listen on
     #[arg(short, long, default_value_t = 3000)]
     port: u16,
@@ -50,7 +57,7 @@ fn main() {
     runtime.block_on(async {
         let app = Router::new().fallback(worker_handler).with_state(args.port);
 
-        let addr = SocketAddr::from(([127, 0, 0, 1], args.port));
+        let addr = SocketAddr::new(args.host, args.port);
 
         let listener = TcpListener::bind(addr)
             .await

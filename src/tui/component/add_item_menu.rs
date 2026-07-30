@@ -1,6 +1,7 @@
 use super::{ComponentAction, HandleEvent};
 use crate::load_balancer::load_balancer::LoadBalancer;
-use crate::load_balancer::state::{Command, CommandResponse};
+use crate::load_balancer::state::{Command, CommandResponse, WorkerKind};
+use std::net::SocketAddr;
 use crate::tui::models::InputField;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -41,10 +42,15 @@ impl AddItemMenu {
     }
 
     pub fn submit(&mut self, load_balancer: &mut LoadBalancer, table_state: &mut TableState) {
-        let Ok(port) = self.port_str.parse::<u16>() else {
-            self.port_error = true;
-            self.error = None;
-            return;
+        // "3005" -> worker process run by this node, "10.0.0.5:8080" -> external endpoint.
+        let target = match (self.port_str.parse::<u16>(), self.port_str.parse::<SocketAddr>()) {
+            (Ok(port), _) => Ok(port),
+            (_, Ok(addr)) => Err(addr),
+            _ => {
+                self.port_error = true;
+                self.error = Some("expected a port or ip:port".into());
+                return;
+            }
         };
 
         if self.name.is_empty() {
@@ -54,10 +60,15 @@ impl AddItemMenu {
             return;
         }
 
-        let command = Command::AddWorker {
-            name: self.name.clone(),
-            num_threads: 1,
-            port: Some(port),
+        let command = match target {
+            Ok(port) => load_balancer.add_managed_worker(self.name.clone(), 1, Some(port)),
+            Err(addr) => Command::AddWorker {
+                name: self.name.clone(),
+                num_threads: 1,
+                kind: WorkerKind::External,
+                host: addr.ip(),
+                port: Some(addr.port()),
+            },
         };
 
         match load_balancer.execute(command) {
@@ -103,7 +114,7 @@ impl HandleEvent for AddItemMenu {
             KeyCode::Char(c) => {
                 match self.focused {
                     InputField::Name => self.name.push(c),
-                    InputField::Port if c.is_numeric() => {
+                    InputField::Port if c.is_ascii_digit() || c == '.' || c == ':' => {
                         self.port_str.push(c);
                         self.port_error = false;
                     }
