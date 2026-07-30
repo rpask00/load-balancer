@@ -67,6 +67,7 @@ server, the TUI thread, and the background loops all coordinate through.
 | --- | --- |
 | `src/main.rs` | Entry point. Parses node flags, boots the HTTP server, TUI (or headless mode), and background loops (health check, pruning, auto-strategy). |
 | `src/server.rs` | `axum` router: `POST /strategy` admin endpoint and the reverse proxy fallback. |
+| `src/raft/` | Raft with openraft: type config, in-memory log store, state machine applying `Command`s to the `LoadBalancer`, HTTP network, and the internal `/raft/*` + `/cluster/*` server. |
 | `src/config.rs` | `NodeConfig` (per-node CLI flags) and cluster-wide constants (worker port range). |
 | `src/load_balancer/load_balancer.rs` | Core `LoadBalancer`: worker pool, port pool, request preparation, strategy management, lifecycle. |
 | `src/load_balancer/worker.rs` | `Worker`: spawns/manages an `lb_worker` child process, proxies requests, tracks status. |
@@ -158,6 +159,7 @@ ports starting at `3000`.
 | `--node-id` | `1` | Unique id of this node; owner of the worker processes it starts |
 | `--host` | `127.0.0.1` | Address the node listens on; its worker processes bind to it too. Must be a concrete IP (not `0.0.0.0`) |
 | `--port` | `1337` | Port for client traffic and the admin API (must be outside the worker port range) |
+| `--raft-port` | `21001` | Internal port: Raft RPCs between nodes and cluster administration (`/raft/*`, `/cluster/*`) |
 | `--workers` | `25` | Worker processes started at boot |
 | `--headless` | off | No TUI; logs also go to stderr; stop with Ctrl+C or SIGTERM |
 | `--log-file` | `tui.log` | Log file |
@@ -166,18 +168,64 @@ ports starting at `3000`.
 cargo run --bin load_balancer -- --headless --workers 5
 ```
 
-### Running several nodes
+### Running a Raft cluster
 
-Nodes don't share state yet (that's the upcoming Raft step), so each manages
-only its own workers. Workers get ports from `3000` on the node's host, so give
-nodes on one machine different loopback addresses (Linux routes all of
-`127.0.0.0/8` to `lo`):
+Nodes replicate their configuration (strategy, auto mode, worker registry)
+with Raft ([openraft](https://github.com/databendlabs/openraft)). Every node
+proxies client traffic to all workers in the shared registry; a managed worker
+process is started only by its owner node.
+
+Workers get ports from `3000` on the node's host, so give nodes on one machine
+different loopback addresses (Linux routes all of `127.0.0.0/8` to `lo`):
 
 ```bash
 cargo build
-./target/debug/load_balancer --headless --node-id 1 --host 127.0.0.1 --port 1337 --log-file node1.log
-./target/debug/load_balancer --headless --node-id 2 --host 127.0.0.2 --port 1337 --log-file node2.log
+./target/debug/load_balancer --headless --node-id 1 --host 127.0.0.1 --workers 0 --log-file node1.log
+./target/debug/load_balancer --headless --node-id 2 --host 127.0.0.2 --workers 0 --log-file node2.log
+./target/debug/load_balancer --headless --node-id 3 --host 127.0.0.3 --workers 0 --log-file node3.log
 ```
+
+Form the cluster through the first node's internal port:
+
+```bash
+# 1. node 1 becomes a one-node cluster (and its leader)
+curl -X POST http://127.0.0.1:21001/cluster/init
+# 2. replicate the log to nodes 2 and 3 (blocks until they caught up)
+curl -X POST http://127.0.0.1:21001/cluster/add-learner -H 'Content-Type: application/json' \
+  -d '{"node_id": 2, "raft_addr": "127.0.0.2:21001", "http_addr": "127.0.0.2:1337"}'
+curl -X POST http://127.0.0.1:21001/cluster/add-learner -H 'Content-Type: application/json' \
+  -d '{"node_id": 3, "raft_addr": "127.0.0.3:21001", "http_addr": "127.0.0.3:1337"}'
+# 3. make all three voters
+curl -X POST http://127.0.0.1:21001/cluster/change-membership -H 'Content-Type: application/json' -d '[1, 2, 3]'
+```
+
+Then propose commands on the leader; they are applied on every node:
+
+```bash
+curl -X POST http://127.0.0.1:21001/cluster/write -H 'Content-Type: application/json' \
+  -d '{"AddWorker": {"name": "w1", "num_threads": 4, "kind": {"Managed": {"owner": 2}}, "host": "127.0.0.2", "port": null}}'
+curl http://127.0.0.3:1337/hello          # proxied by node 3 to node 2's worker
+```
+
+| Endpoint (internal port) | Purpose |
+| --- | --- |
+| `POST /cluster/init` | Initialize a cluster: no body = this node alone, or a list of `{node_id, raft_addr, http_addr}` |
+| `POST /cluster/add-learner` | Add a node as a learner (`{node_id, raft_addr, http_addr}`) |
+| `POST /cluster/change-membership` | Set the voters, e.g. `[1, 2, 3]` |
+| `GET /cluster/metrics` | Raft view of this node: role, term, leader, applied log, membership |
+| `GET /cluster/state` | This node's copy of the replicated state |
+| `POST /cluster/write` | Propose a raw `Command` (JSON). On a follower: `421` with the leader in the body |
+| `POST /raft/*` | Raft RPCs between nodes (append, vote, pre-vote, snapshot, transfer-leader) |
+
+> **Current limitations (in progress):**
+> - Only `/cluster/write` goes through Raft. The TUI, `POST /strategy`, the
+>   decision engine, the startup workers (`--workers`), pruning and shutdown
+>   still change the local state directly, which makes a cluster node diverge.
+>   Use `--workers 0` and `/cluster/write` in a cluster until those writes are
+>   routed through the leader.
+> - The Raft log is kept in memory: a restarted node has to rejoin under a new
+>   node id.
+> - Without `/cluster/init` a node runs standalone, exactly as before.
 
 To use a worker binary from a different location, set `LB_WORKER_PATH`:
 

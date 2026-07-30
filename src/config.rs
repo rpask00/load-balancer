@@ -26,6 +26,11 @@ pub struct NodeConfig {
     #[arg(long, default_value_t = 1337)]
     pub port: u16,
 
+    /// Internal port for Raft RPCs between nodes and cluster administration
+    /// (`/raft/*`, `/cluster/*`)
+    #[arg(long, default_value_t = 21001)]
+    pub raft_port: u16,
+
     /// Number of worker processes started at boot
     #[arg(long, default_value_t = 25)]
     pub workers: u16,
@@ -44,6 +49,10 @@ impl NodeConfig {
         SocketAddr::new(self.host, self.port)
     }
 
+    pub fn raft_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.host, self.raft_port)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.host.is_unspecified() {
             return Err(format!(
@@ -51,15 +60,20 @@ impl NodeConfig {
                 self.host
             ));
         }
-        if self.port == 0 {
-            return Err("--port must not be 0".into());
-        }
         let worker_ports = FIRST_WORKER_PORT..FIRST_WORKER_PORT.saturating_add(MAX_WORKERS_COUNT);
-        if worker_ports.contains(&self.port) {
-            return Err(format!(
-                "--port {} collides with the worker port range {}..{}",
-                self.port, worker_ports.start, worker_ports.end
-            ));
+        for (flag, port) in [("--port", self.port), ("--raft-port", self.raft_port)] {
+            if port == 0 {
+                return Err(format!("{flag} must not be 0"));
+            }
+            if worker_ports.contains(&port) {
+                return Err(format!(
+                    "{flag} {port} collides with the worker port range {}..{}",
+                    worker_ports.start, worker_ports.end
+                ));
+            }
+        }
+        if self.port == self.raft_port {
+            return Err("--port and --raft-port must differ".into());
         }
         if self.workers > MAX_WORKERS_COUNT {
             return Err(format!("--workers must be at most {MAX_WORKERS_COUNT}"));
@@ -82,6 +96,7 @@ mod tests {
         let c = config(&[]);
         assert_eq!(c.node_id, 1);
         assert_eq!(c.http_addr(), "127.0.0.1:1337".parse().unwrap());
+        assert_eq!(c.raft_addr(), "127.0.0.1:21001".parse().unwrap());
         assert_eq!(c.workers, 25);
         assert!(!c.headless);
         assert!(c.validate().is_ok());
@@ -93,6 +108,8 @@ mod tests {
         assert!(config(&["--port", "0"]).validate().is_err());
         assert!(config(&["--port", "3500"]).validate().is_err());
         assert!(config(&["--workers", "5000"]).validate().is_err());
+        assert!(config(&["--raft-port", "1337"]).validate().is_err());
+        assert!(config(&["--raft-port", "3001"]).validate().is_err());
         assert!(config(&["--node-id", "2", "--host", "127.0.0.2", "--port", "1338"])
             .validate()
             .is_ok());

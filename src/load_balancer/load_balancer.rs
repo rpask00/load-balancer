@@ -1,5 +1,5 @@
 use crate::load_balancer::state::{
-    Command, CommandResponse, LbState, NodeId, WorkerId, WorkerKind, WorkerLifecycle, WorkerSpec,
+    Command, CommandError, CommandResponse, LbState, NodeId, WorkerId, WorkerKind, WorkerLifecycle, WorkerSpec,
 };
 use crate::load_balancer::strategy::{
     LoadBalancingPolicy, LoadBalancingStrategy, StrategyRegistry,
@@ -109,6 +109,28 @@ impl LoadBalancer {
         }
 
         Ok(response)
+    }
+
+    /// Applies a command committed by Raft. Unlike [`execute`](Self::execute)
+    /// there are no local checks and no local rollback: every node must apply
+    /// the same entries the same way. A worker process that fails to start is
+    /// only logged here (removing it is a decision to propose, not to apply).
+    pub fn apply_committed(&mut self, command: Command) -> Result<CommandResponse, CommandError> {
+        let response = self.state.apply(command);
+        self.reconcile_and_log();
+        response
+    }
+
+    /// Replaces the whole state with one received in a Raft snapshot.
+    pub fn install_state(&mut self, state: LbState) {
+        self.state = state;
+        self.reconcile_and_log();
+    }
+
+    fn reconcile_and_log(&mut self) {
+        for (id, error) in self.reconcile() {
+            log::error!("Worker {id} failed to start: {error}");
+        }
     }
 
     /// Brings the runtime in line with `self.state`. Returns the workers whose

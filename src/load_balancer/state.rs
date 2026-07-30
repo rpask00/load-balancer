@@ -100,6 +100,25 @@ impl fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
+/// Short form for logs (required by openraft for log payloads).
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Command::SetStrategy(policy) => write!(f, "SetStrategy({policy})"),
+            Command::AutoStrategy(policy) => write!(f, "AutoStrategy({policy})"),
+            Command::EnableAutoStrategy => write!(f, "EnableAutoStrategy"),
+            Command::AddWorker {
+                name, kind, host, port, ..
+            } => {
+                let port = port.map_or("auto".to_string(), |p| p.to_string());
+                write!(f, "AddWorker({name}, {kind:?}, {host}:{port})")
+            }
+            Command::CloseWorker(id) => write!(f, "CloseWorker({id})"),
+            Command::RemoveWorker(id) => write!(f, "RemoveWorker({id})"),
+        }
+    }
+}
+
 impl LbState {
     pub fn new(policy: LoadBalancingPolicy) -> Self {
         Self {

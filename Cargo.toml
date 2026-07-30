@@ -25,6 +25,8 @@ log = "0.4"
 simplelog = "0.12"
 rand = "0.8"
 serde = { version = "1.0.228", features = ["derive"] }
+openraft = { version = "0.10.2", features = ["serde"] }
+futures = "0.3"
 
 
 [[bin]]

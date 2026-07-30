@@ -11,6 +11,7 @@ use load_balancer::load_balancer::decision_engine::DecisionEngine;
 use load_balancer::load_balancer::load_balancer::{self as lb, LoadBalancer};
 use load_balancer::load_balancer::state::Command;
 use load_balancer::load_balancer::strategy::LoadBalancingPolicy;
+use load_balancer::raft::{self, api::RaftApp};
 use load_balancer::server::{self, SharedLoadBalancer};
 use load_balancer::tui::app::App;
 use load_balancer::tui::ui::draw;
@@ -46,6 +47,10 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(http_addr)
         .await
         .wrap_err_with(|| format!("failed to listen on {http_addr}"))?;
+    let raft_addr = config.raft_addr();
+    let raft_listener = TcpListener::bind(raft_addr)
+        .await
+        .wrap_err_with(|| format!("failed to listen on {raft_addr}"))?;
 
     let load_balancer: SharedLoadBalancer = Arc::new(RwLock::new(LoadBalancer::new(
         config.node_id,
@@ -53,7 +58,24 @@ async fn main() -> Result<()> {
         LoadBalancingPolicy::LeastConnections,
     )?));
 
-    log::info!("Node {} listening on http://{http_addr}", config.node_id);
+    let raft = raft::start(config.node_id, Arc::clone(&load_balancer)).await?;
+    let raft_app = Arc::new(RaftApp {
+        node_id: config.node_id,
+        raft_addr,
+        http_addr,
+        raft: raft.clone(),
+        load_balancer: Arc::clone(&load_balancer),
+    });
+    let raft_server = task::spawn(async move {
+        if let Err(e) = axum::serve(raft_listener, raft::api::router(raft_app)).await {
+            log::error!("Raft server failed: {e}");
+        }
+    });
+
+    log::info!(
+        "Node {} listening on http://{http_addr} (raft/cluster API on http://{raft_addr})",
+        config.node_id
+    );
 
     spawn_initial_workers(&load_balancer, config.workers);
     let prune_task = spawn_background_loops(&load_balancer);
@@ -86,6 +108,11 @@ async fn main() -> Result<()> {
     if let Err(e) = lb::shutdown(&load_balancer).await {
         eprintln!("Failed to shut down workers cleanly: {e}");
     }
+
+    if let Err(e) = raft.shutdown().await {
+        eprintln!("Failed to shut down Raft: {e}");
+    }
+    raft_server.abort();
 
     Ok(())
 }
