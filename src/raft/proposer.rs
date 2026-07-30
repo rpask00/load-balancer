@@ -69,7 +69,11 @@ impl Proposer {
 
         let deadline = Instant::now() + PROPOSE_TIMEOUT;
         loop {
-            let leader = match self.raft.client_write(command.clone()).await {
+            let write = tokio::time::timeout_at(deadline, self.raft.client_write(command.clone()));
+            let Ok(result) = write.await else {
+                bail!("{command} not committed within {PROPOSE_TIMEOUT:?}: no majority of the cluster reachable");
+            };
+            let leader = match result {
                 Ok(response) => return Ok(response.data?),
                 Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => forward,
                 Err(e) => bail!("proposal failed: {e}"),
