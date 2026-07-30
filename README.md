@@ -65,8 +65,9 @@ server, the TUI thread, and the background loops all coordinate through.
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.rs` | Entry point. Boots the HTTP server, TUI, and background loops (health check, pruning, auto-strategy). |
-| `src/config.rs` | Static config: listen port, worker port range, node id and host. |
+| `src/main.rs` | Entry point. Parses node flags, boots the HTTP server, TUI (or headless mode), and background loops (health check, pruning, auto-strategy). |
+| `src/server.rs` | `axum` router: `POST /strategy` admin endpoint and the reverse proxy fallback. |
+| `src/config.rs` | `NodeConfig` (per-node CLI flags) and cluster-wide constants (worker port range). |
 | `src/load_balancer/load_balancer.rs` | Core `LoadBalancer`: worker pool, port pool, request preparation, strategy management, lifecycle. |
 | `src/load_balancer/worker.rs` | `Worker`: spawns/manages an `lb_worker` child process, proxies requests, tracks status. |
 | `src/load_balancer/strategy/` | `LoadBalancingStrategy` trait, `LoadBalancingPolicy` enum, `StrategyRegistry`, and the three strategy implementations. |
@@ -101,9 +102,10 @@ This crate produces three binaries:
    A managed process that dies is removed automatically. An unreachable
    external worker is marked `NotResponding`, skipped by the strategies, and
    comes back once it is reachable again.
-2. **Request handling.** For each incoming request, `handle()` reads the shared
-   state, asks the active strategy to `select_worker()`, rewrites the URI to
-   point at the chosen worker's port, and proxies the request through.
+2. **Request handling.** An `axum` router (`src/server.rs`) handles
+   `POST /strategy`; every other request goes to the `proxy` fallback, which
+   asks the active strategy to `select_worker()` and forwards the request to
+   the chosen worker's address (`Worker::forward`).
 3. **Strategy selection.** Strategies implement `LoadBalancingStrategy` and are
    produced by a `StrategyRegistry` keyed on `LoadBalancingPolicy`. The "load"
    signals (connection counts) are approximated using each worker's `Arc`
@@ -116,9 +118,8 @@ This crate produces three binaries:
 5. **TUI.** The dashboard renders the worker table and lets you add/delete
    workers and change the active mode using the keyboard or mouse.
 
-> **Note:** On startup `main.rs` spawns 25 demo workers with random thread counts
-> for demonstration. Adjust or remove that block in `src/main.rs` for your own
-> use.
+> **Note:** On startup the node spawns demo workers (25 by default) with random
+> thread counts. Change the number with `--workers` (`--workers 0` for none).
 
 ## Prerequisites
 
@@ -150,6 +151,34 @@ cargo run
 The balancer listens on `http://127.0.0.1:1337` by default. Workers are assigned
 ports starting at `3000`.
 
+### Node options
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--node-id` | `1` | Unique id of this node; owner of the worker processes it starts |
+| `--host` | `127.0.0.1` | Address the node listens on; its worker processes bind to it too. Must be a concrete IP (not `0.0.0.0`) |
+| `--port` | `1337` | Port for client traffic and the admin API (must be outside the worker port range) |
+| `--workers` | `25` | Worker processes started at boot |
+| `--headless` | off | No TUI; logs also go to stderr; stop with Ctrl+C or SIGTERM |
+| `--log-file` | `tui.log` | Log file |
+
+```bash
+cargo run --bin load_balancer -- --headless --workers 5
+```
+
+### Running several nodes
+
+Nodes don't share state yet (that's the upcoming Raft step), so each manages
+only its own workers. Workers get ports from `3000` on the node's host, so give
+nodes on one machine different loopback addresses (Linux routes all of
+`127.0.0.0/8` to `lo`):
+
+```bash
+cargo build
+./target/debug/load_balancer --headless --node-id 1 --host 127.0.0.1 --port 1337 --log-file node1.log
+./target/debug/load_balancer --headless --node-id 2 --host 127.0.0.2 --port 1337 --log-file node2.log
+```
+
 To use a worker binary from a different location, set `LB_WORKER_PATH`:
 
 ```bash
@@ -174,6 +203,7 @@ cargo run --bin playground -- --iterations 100 --batch-size 5
 | --- | --- | --- |
 | `--iterations`, `-i` | `100` | Number of batches to send |
 | `--batch-size`, `-b` | `5` | Concurrent requests per batch |
+| `--target`, `-t` | `http://127.0.0.1:1337` | Balancer node to send requests to |
 
 ### Change the strategy at runtime
 
@@ -216,18 +246,21 @@ Round Robin / Least Connections / Least Load, or back to Auto.
 
 ## Configuration
 
-Defaults live in `src/config.rs`:
+Per-node settings are command-line flags (see [Node options](#node-options)).
+Cluster-wide constants live in `src/config.rs`; they drive port assignment in
+the replicated state, so all nodes must be built with the same values:
 
 | Constant | Default | Meaning |
 | --- | --- | --- |
-| `PORT` | `1337` | Port the balancer listens on |
 | `FIRST_WORKER_PORT` | `3000` | First port assigned to spawned workers |
 | `MAX_WORKERS_COUNT` | `1000` | Size of the worker port range |
-| `NODE_ID` | `1` | Id of this balancer node (owner of the workers it starts) |
-| `NODE_HOST` | `127.0.0.1` | Address this node's worker processes listen on |
 
-Logs are written to `tui.log` in the working directory (the TUI takes over the
-terminal, so logging goes to a file).
+Logs are written to `tui.log` in the working directory by default (the TUI
+takes over the terminal, so logging goes to a file); see `--log-file`.
+
+Admin API errors are reported with proper status codes: `400` for an invalid
+strategy request, `503` when no worker is available, `502` when the chosen
+worker fails.
 
 ## Extending
 

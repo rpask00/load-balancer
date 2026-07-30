@@ -1,4 +1,4 @@
-use crate::config::{FIRST_WORKER_PORT, MAX_WORKERS_COUNT, PORT};
+use crate::config::{FIRST_WORKER_PORT, MAX_WORKERS_COUNT};
 use crate::load_balancer::strategy::LoadBalancingPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -167,14 +167,9 @@ impl LbState {
         }
 
         let port = match (kind, port) {
+            // Ports used by the balancer nodes themselves are per-node settings,
+            // so they are checked by the proposing node, not here.
             (_, Some(0)) => return Err(CommandError::InvalidPort(0)),
-            // Managed workers run on a balancer node, next to its own listener.
-            (WorkerKind::Managed { .. }, Some(port)) if port == PORT => {
-                return Err(CommandError::InvalidPort(port))
-            }
-            (WorkerKind::External, Some(port)) if port == PORT && host.is_loopback() => {
-                return Err(CommandError::InvalidPort(port))
-            }
             (_, Some(port)) => port,
             (WorkerKind::Managed { .. }, None) => {
                 self.lowest_free_port(host).ok_or(CommandError::NoFreePort)?
@@ -289,8 +284,6 @@ mod tests {
         assert_eq!(state.apply(managed(1, HOST_A, Some(4000))), Err(CommandError::AddressInUse(taken)));
         assert_eq!(state.apply(external(HOST_A, Some(4000))), Err(CommandError::AddressInUse(taken)));
         assert_eq!(state.apply(managed(1, HOST_A, Some(0))), Err(CommandError::InvalidPort(0)));
-        assert_eq!(state.apply(managed(1, HOST_B, Some(PORT))), Err(CommandError::InvalidPort(PORT)));
-        assert_eq!(state.apply(external(HOST_A, Some(PORT))), Err(CommandError::InvalidPort(PORT)));
         assert_eq!(state.apply(external(HOST_A, None)), Err(CommandError::PortRequired));
         assert_eq!(
             state.apply(Command::AddWorker {
@@ -304,9 +297,8 @@ mod tests {
         );
         assert_eq!(state.workers.len(), 1);
 
-        // Same port on a different host is fine, also PORT on a remote host.
+        // Same port on a different host is fine.
         assert!(state.apply(managed(2, HOST_B, Some(4000))).is_ok());
-        assert!(state.apply(external(HOST_B, Some(PORT))).is_ok());
     }
 
     #[test]

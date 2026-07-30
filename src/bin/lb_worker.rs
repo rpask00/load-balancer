@@ -64,12 +64,15 @@ fn main() {
             .unwrap_or_else(|_| panic!("failed to bind to {}", args.port));
 
         let shutdown_signal = async {
+            let mut stdin = BufReader::new(tokio::io::stdin());
             loop {
-                let mut stdin = BufReader::new(tokio::io::stdin());
                 let mut line = String::new();
-                stdin.read_line(&mut line).await.unwrap();
-                if line == "shutdown\n" {
-                    break;
+                // EOF (0 bytes) means the balancer is gone: shut down instead
+                // of spinning on an empty read forever.
+                match stdin.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if line == "shutdown\n" => break,
+                    Ok(_) => {}
                 }
             }
         };

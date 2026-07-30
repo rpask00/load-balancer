@@ -5,20 +5,17 @@ use crate::load_balancer::strategy::{
     LoadBalancingPolicy, LoadBalancingStrategy, StrategyRegistry,
 };
 use crate::load_balancer::worker::{Worker, WorkerStatus};
-use axum::http::{Request, Uri};
 use color_eyre::eyre::eyre;
-use hyper::body::Incoming;
 use std::collections::BTreeMap;
-use std::str::FromStr;
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 pub struct LoadBalancer {
     /// This node. Only managed workers owned by it get a local process.
     node_id: NodeId,
-    /// Address managed workers of this node listen on.
-    node_host: IpAddr,
+    /// Where this node serves HTTP; its managed workers listen on the same IP.
+    http_addr: SocketAddr,
     state: LbState,
     pub workers: Vec<Arc<Worker>>,
     pub strategy: Box<dyn LoadBalancingStrategy>,
@@ -29,7 +26,7 @@ pub struct LoadBalancer {
 impl LoadBalancer {
     pub fn new(
         node_id: NodeId,
-        node_host: IpAddr,
+        http_addr: SocketAddr,
         policy: LoadBalancingPolicy,
     ) -> color_eyre::Result<Self> {
         let strategy_registry = StrategyRegistry::default();
@@ -40,7 +37,7 @@ impl LoadBalancer {
 
         Ok(LoadBalancer {
             node_id,
-            node_host,
+            http_addr,
             state: LbState::new(policy),
             workers: vec![],
             strategy,
@@ -57,15 +54,37 @@ impl LoadBalancer {
         self.node_id
     }
 
+    pub fn http_addr(&self) -> SocketAddr {
+        self.http_addr
+    }
+
     /// Command that adds a worker process run by this node.
     pub fn add_managed_worker(&self, name: String, num_threads: u8, port: Option<u16>) -> Command {
         Command::AddWorker {
             name,
             num_threads,
             kind: WorkerKind::Managed { owner: self.node_id },
-            host: self.node_host,
+            host: self.http_addr.ip(),
             port,
         }
+    }
+
+    /// Checks that depend on this node's own settings and therefore can't live
+    /// in the deterministic `LbState::apply`: a worker must not point at this
+    /// node's HTTP listener (it would proxy to itself).
+    fn check_locally(&self, command: &Command) -> color_eyre::Result<()> {
+        if let Command::AddWorker {
+            host,
+            port: Some(port),
+            ..
+        } = command
+        {
+            let same_host = *host == self.http_addr.ip() || host.is_loopback();
+            if *port == self.http_addr.port() && same_host {
+                return Err(eyre!("port {port} is this balancer's own port"));
+            }
+        }
+        Ok(())
     }
 
     fn owns(&self, spec: &WorkerSpec) -> bool {
@@ -73,6 +92,7 @@ impl LoadBalancer {
     }
 
     pub fn execute(&mut self, command: Command) -> color_eyre::Result<CommandResponse> {
+        self.check_locally(&command)?;
         let response = self.state.apply(command)?;
 
         let failures = self.reconcile();
@@ -133,31 +153,6 @@ impl LoadBalancer {
         }
 
         failures
-    }
-
-    pub fn prepare_request(
-        &self,
-        mut worker_uri: String,
-        req: Request<Incoming>,
-    ) -> color_eyre::Result<Request<Incoming>> {
-        if let Some(path_and_query) = req.uri().path_and_query() {
-            worker_uri.push_str(path_and_query.as_str());
-        }
-
-        let new_uri = Uri::from_str(&worker_uri)?;
-
-        let headers = req.headers().clone();
-
-        let mut new_req = Request::builder()
-            .method(req.method())
-            .uri(new_uri)
-            .body(req.into_body())?;
-
-        for (key, value) in headers.iter() {
-            new_req.headers_mut().insert(key, value.clone());
-        }
-
-        Ok(new_req)
     }
 
     /// Workers this node should finish now: draining, idle, and either run by
@@ -283,7 +278,7 @@ pub async fn shutdown(load_balancer: &RwLock<LoadBalancer>) -> color_eyre::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr};
 
     const ME: NodeId = 1;
     const OTHER: NodeId = 2;
@@ -303,7 +298,8 @@ mod tests {
     }
 
     fn balancer_with_foreign_workers() -> (LoadBalancer, WorkerId, WorkerId) {
-        let mut lb = LoadBalancer::new(ME, HOST, LoadBalancingPolicy::RoundRobin).unwrap();
+        let addr = SocketAddr::new(HOST, 1337);
+        let mut lb = LoadBalancer::new(ME, addr, LoadBalancingPolicy::RoundRobin).unwrap();
         let remote = add(&mut lb, WorkerKind::Managed { owner: OTHER }, 5001);
         let external = add(&mut lb, WorkerKind::External, 5002);
         (lb, remote, external)
@@ -326,6 +322,22 @@ mod tests {
         assert_eq!(finished, vec![external]);
         // Both stop receiving traffic.
         assert!(lb.workers.iter().all(|w| !w.is_running()));
+    }
+
+    #[test]
+    fn rejects_workers_pointing_at_own_listener() {
+        let (mut lb, _, _) = balancer_with_foreign_workers();
+        for kind in [WorkerKind::Managed { owner: ME }, WorkerKind::External] {
+            let result = lb.execute(Command::AddWorker {
+                name: "loop".into(),
+                num_threads: 1,
+                kind,
+                host: HOST,
+                port: Some(1337),
+            });
+            assert!(result.is_err());
+        }
+        assert_eq!(lb.workers.len(), 2);
     }
 
     #[tokio::test]

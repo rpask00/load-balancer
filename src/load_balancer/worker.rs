@@ -1,11 +1,10 @@
 use crate::load_balancer::state::{WorkerId, WorkerKind, WorkerSpec};
-use crate::load_balancer::BoxBodyResponse;
+use axum::body::Body;
+use axum::http::{Request, Response, Uri, Version};
 use color_eyre::eyre::eyre;
-use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::Request;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::{Client, Error};
+use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
@@ -26,7 +25,7 @@ pub struct Worker {
     pub status: RwLock<WorkerStatus>,
     pub addr: SocketAddr,
     pub kind: WorkerKind,
-    client: Client<HttpConnector, Incoming>,
+    client: Client<HttpConnector, Body>,
     pub num_threads: u8,
     process: Option<Arc<RwLock<Child>>>,
 }
@@ -69,13 +68,16 @@ impl Worker {
         self.process.is_some()
     }
 
-    pub async fn handle(&self, req: Request<Incoming>) -> Result<BoxBodyResponse, Error> {
-        let result = self
-            .client
-            .request(req)
-            .await
-            .map(|res| res.map(|body| body.map_err(|e| e.into()).boxed()));
-        result
+    /// Forwards a client request to this worker: same method, headers, path
+    /// and query, with the URI pointed at the worker's address.
+    pub async fn forward(&self, req: Request<Body>) -> color_eyre::Result<Response<Incoming>> {
+        let (mut parts, body) = req.into_parts();
+
+        let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+        parts.uri = Uri::try_from(format!("http://{}{}", self.addr, path_and_query))?;
+        parts.version = Version::HTTP_11;
+
+        Ok(self.client.request(Request::from_parts(parts, body)).await?)
     }
 
     fn set_status(&self, status: WorkerStatus) -> color_eyre::Result<()> {
@@ -165,15 +167,26 @@ fn spawn_worker_process(spec: &WorkerSpec) -> color_eyre::Result<Child> {
         ));
     }
 
-    Ok(Command::new(&worker_path)
+    let mut command = Command::new(&worker_path);
+    command
         .arg("--host")
         .arg(spec.addr.ip().to_string())
         .arg("--port")
         .arg(spec.addr.port().to_string())
         .arg("--num-threads")
         .arg(spec.num_threads.to_string())
-        .stdin(Stdio::piped()) // open a pipe to child's stdin
-        .spawn()?)
+        .stdin(Stdio::piped()); // open a pipe to child's stdin
+
+    // Own process group: Ctrl+C in the terminal reaches only the balancer,
+    // which then stops its workers gracefully. If the balancer dies, the
+    // worker sees EOF on stdin and exits on its own.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
+    Ok(command.spawn()?)
 }
 
 /// Location of the `lb_worker` binary: `LB_WORKER_PATH` if set, otherwise

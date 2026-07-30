@@ -18,6 +18,8 @@ pub struct App {
     pub table_state: TableState,
     pub load_balancer: Arc<RwLock<LoadBalancer>>,
     pub should_quit: bool,
+    /// Shown in the header, e.g. "node 1 @ 127.0.0.1:1337".
+    pub node_label: String,
     // sub-components
     pub main_menu: MainMenu,
     pub add_item_menu: Option<AddItemMenu>,
@@ -26,8 +28,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(load_balancer: Arc<RwLock<LoadBalancer>>) -> Self {
+    pub fn new(load_balancer: Arc<RwLock<LoadBalancer>>, node_label: String) -> Self {
         Self {
+            node_label,
             table_state: TableState::default().with_selected(Some(0)),
             should_quit: false,
             load_balancer,
