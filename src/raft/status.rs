@@ -1,13 +1,9 @@
-//! A plain summary of the cluster as seen by this node, for the TUI.
-
 use super::{Raft, TypeConfig};
 use crate::load_balancer::state::NodeId;
 use openraft::async_runtime::WatchReceiver;
 use openraft::{Instant, RaftMetrics, ServerState};
 use std::time::Duration;
 
-/// A member the leader hasn't heard from for this long is shown as
-/// unreachable (about one election timeout).
 pub const UNREACHABLE_AFTER: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,24 +22,16 @@ pub struct MemberStatus {
     pub id: NodeId,
     pub raft_addr: String,
     pub http_addr: String,
-    /// Voters elect the leader and count towards the majority; learners only
-    /// receive the log.
     pub voter: bool,
-    /// Known on the leader only.
     pub replication: Replication,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Replication {
-    /// Not the leader: replication progress is unknown here.
     Unknown,
-    /// This member is the leader itself.
     Leader,
-    /// Has every entry the leader has.
     UpToDate,
-    /// Missing this many entries.
     Behind(u64),
-    /// No response for [`UNREACHABLE_AFTER`] or never.
     Unreachable,
 }
 
@@ -104,8 +92,6 @@ impl ClusterStatus {
         self.members.iter().filter(|m| m.voter).count()
     }
 
-    /// Voters the leader can currently reach (itself included). `None` when
-    /// this node isn't the leader and can't tell.
     pub fn reachable_voters(&self) -> Option<usize> {
         if self.role != ServerState::Leader {
             return None;
@@ -152,7 +138,6 @@ mod tests {
     fn replication_progress() {
         assert_eq!(replication_of(Some(10), Some(10), RECENT), Replication::UpToDate);
         assert_eq!(replication_of(Some(7), Some(10), RECENT), Replication::Behind(3));
-        // Nothing replicated yet: index 0..=10 are missing.
         assert_eq!(replication_of(None, Some(10), RECENT), Replication::Behind(11));
         assert_eq!(replication_of(None, None, RECENT), Replication::UpToDate);
     }

@@ -14,28 +14,14 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Runtime side of a balancer node.
-///
-/// The configuration lives in the replicated [`LbState`] and changes only when
-/// Raft applies a committed command ([`apply_committed`](Self::apply_committed)).
-/// The runtime then reconciles itself: rebuilds the strategy, starts processes
-/// for the workers this node owns, stops routing to draining ones.
-///
-/// Nothing here writes the state on its own initiative. Decisions such as
-/// "this worker is idle, remove it" are returned to the caller, which proposes
-/// them through Raft ([`Proposer`]).
 pub struct LoadBalancer {
-    /// This node. Only managed workers owned by it get a local process.
     node_id: NodeId,
-    /// Where this node serves HTTP; its managed workers listen on the same IP.
     http_addr: SocketAddr,
     state: LbState,
     pub workers: Vec<Arc<Worker>>,
     pub strategy: Box<dyn LoadBalancingStrategy>,
     strategy_registry: StrategyRegistry,
     retiring: Vec<Arc<Worker>>,
-    /// Owned workers whose process failed to start. Not retried; they are
-    /// proposed for removal by [`prune_workers`].
     failed_to_start: BTreeSet<WorkerId>,
 }
 
@@ -75,7 +61,6 @@ impl LoadBalancer {
         self.http_addr
     }
 
-    /// Command that adds a worker process run by this node.
     pub fn add_managed_worker(&self, name: String, num_threads: u8, port: Option<u16>) -> Command {
         Command::AddWorker {
             name,
@@ -86,10 +71,6 @@ impl LoadBalancer {
         }
     }
 
-    /// Checks done by the proposing node before a command enters the log.
-    /// They depend on this node's own settings and therefore can't live in the
-    /// deterministic `LbState::apply`: a worker must not point at this node's
-    /// HTTP listener (it would proxy to itself).
     pub fn check_locally(&self, command: &Command) -> color_eyre::Result<()> {
         if let Command::AddWorker {
             host,
@@ -109,23 +90,17 @@ impl LoadBalancer {
         spec.is_owned_by(self.node_id)
     }
 
-    /// Applies a command committed by Raft. No local checks and no local
-    /// rollback: every node must apply the same entries the same way. A worker
-    /// process that fails to start is remembered and later proposed for
-    /// removal.
     pub fn apply_committed(&mut self, command: Command) -> Result<CommandResponse, CommandError> {
         let response = self.state.apply(command);
         self.reconcile();
         response
     }
 
-    /// Replaces the whole state with one received in a Raft snapshot.
     pub fn install_state(&mut self, state: LbState) {
         self.state = state;
         self.reconcile();
     }
 
-    /// Brings the runtime in line with `self.state`.
     fn reconcile(&mut self) {
         if self.strategy.policy() != self.state.policy {
             match self.strategy_registry.build(&self.state.policy) {
@@ -161,7 +136,6 @@ impl LoadBalancer {
         }
 
         for worker in current.into_values() {
-            // Without a local process there is nothing to stop.
             if worker.has_process() && worker.status() != WorkerStatus::Closed {
                 let _ = worker.close();
                 self.retiring.push(worker);
@@ -169,15 +143,6 @@ impl LoadBalancer {
         }
     }
 
-    /// What this node should do about its workers now:
-    /// - `to_close`: workers to start draining: own processes that died, and
-    ///   own workers that never started,
-    /// - `to_remove`: workers that failed to start and are already draining
-    ///   (nothing to shut down),
-    /// - `finished`: draining, idle workers to shut down and then remove: own
-    ///   processes, plus external workers when `is_leader` (one node is enough).
-    ///
-    /// Draining workers of other nodes are left to their owner.
     fn plan_cleanup(&mut self, is_leader: bool) -> CleanupPlan {
         let lifecycle = |id: &WorkerId| self.state.workers.get(id).map(|spec| spec.lifecycle);
 
@@ -246,9 +211,6 @@ fn lock_err<E: std::fmt::Display>(e: E) -> color_eyre::Report {
     eyre!("load balancer lock poisoned: {e}")
 }
 
-/// Runs every worker's health check without holding the lock during the
-/// (possibly slow) probes. Weak references keep the connection counts
-/// (`Arc::strong_count`) used by the strategies undisturbed.
 pub fn health_check(load_balancer: &RwLock<LoadBalancer>) -> color_eyre::Result<()> {
     let workers: Vec<Weak<Worker>> = load_balancer
         .read()
@@ -265,10 +227,6 @@ pub fn health_check(load_balancer: &RwLock<LoadBalancer>) -> color_eyre::Result<
     Ok(())
 }
 
-/// Closes dead workers, shuts down idle draining ones and removes them from
-/// the replicated state. All state changes are proposed through Raft; the lock
-/// is never held while proposing or waiting for a process to exit. Failed
-/// proposals are simply retried on the next run.
 pub async fn prune_workers(
     load_balancer: &RwLock<LoadBalancer>,
     proposer: &Proposer,
@@ -310,12 +268,6 @@ pub async fn prune_workers(
     Ok(())
 }
 
-/// Stops the worker processes run by this node, through the cluster: they are
-/// closed and removed via Raft, so the other nodes stop routing to them.
-/// External workers and workers of other nodes stay registered.
-///
-/// If the cluster can't commit within `timeout` (e.g. no quorum), the local
-/// processes are stopped directly so none is left behind.
 pub async fn shutdown(
     load_balancer: &RwLock<LoadBalancer>,
     proposer: &Proposer,
@@ -408,7 +360,6 @@ mod tests {
 
         assert!(finished_ids(&lb.plan_cleanup(false)).is_empty());
         assert_eq!(finished_ids(&lb.plan_cleanup(true)), vec![external]);
-        // Both stop receiving traffic.
         assert!(lb.workers.iter().all(|w| !w.is_running()));
     }
 
@@ -416,8 +367,6 @@ mod tests {
     fn workers_that_fail_to_start_are_closed_then_removed() {
         let addr = SocketAddr::new(HOST, 1337);
         let mut lb = LoadBalancer::new(ME, addr, LoadBalancingPolicy::RoundRobin).unwrap();
-        // Owned by this node, so it tries to start a process; the binary next
-        // to the test executable doesn't exist.
         std::env::set_var("LB_WORKER_PATH", "/nonexistent/lb_worker");
         let id = add(&mut lb, WorkerKind::Managed { owner: ME }, 5003);
 

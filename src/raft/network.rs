@@ -1,6 +1,3 @@
-//! Raft RPCs to other nodes: JSON over HTTP (reqwest) to their internal
-//! server (`/raft/*`, see [`super::api`]).
-
 use super::{SnapshotData, TypeConfig};
 use openraft::errors::{
     NetworkError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
@@ -34,7 +31,6 @@ impl NetworkFactory {
 impl RaftNetworkFactory<C> for NetworkFactory {
     type Network = NetworkClient;
 
-    /// Doesn't connect; requests connect lazily.
     async fn new_client(&mut self, _target: u64, node: &NodeInfo) -> Self::Network {
         NetworkClient {
             raft_addr: node.raft_addr.clone(),
@@ -49,7 +45,6 @@ pub struct NetworkClient {
 }
 
 impl NetworkClient {
-    /// The remote replies with a JSON `Result<Resp, RaftError>`.
     async fn request<Req, Resp>(
         &self,
         rpc: &str,
@@ -72,7 +67,6 @@ impl NetworkClient {
             .send()
             .await
             .map_err(|e| {
-                // Unreachable makes openraft back off instead of retrying at once.
                 if e.is_connect() {
                     RPCError::Unreachable(Unreachable::new(&e))
                 } else {
@@ -94,7 +88,6 @@ impl NetworkClient {
         let result: Result<Resp, RaftError<C>> =
             serde_json::from_slice(&bytes).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
 
-        // A remote RaftError here is fatal on that node (it stopped).
         result.map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))
     }
 }
@@ -144,7 +137,6 @@ impl RaftNetworkV2<C> for NetworkClient {
     }
 }
 
-/// Wire format of an [`AppendResult`], which has no serde support itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AppendReply {
     Accepted(Option<LogIdOf<C>>),

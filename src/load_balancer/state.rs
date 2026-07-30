@@ -16,10 +16,7 @@ pub enum WorkerLifecycle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerKind {
-    /// An `lb_worker` process started and stopped by the node `owner`.
-    /// Every other node only routes traffic to it.
     Managed { owner: NodeId },
-    /// An endpoint started by someone else; no node manages its process.
     External,
 }
 
@@ -51,9 +48,6 @@ pub enum Command {
     SetStrategy(LoadBalancingPolicy),
     AutoStrategy(LoadBalancingPolicy),
     EnableAutoStrategy,
-    /// For managed workers `host` is the owner node's address and `port` may be
-    /// omitted (the lowest free port on that host is assigned). External
-    /// workers need an explicit port.
     AddWorker {
         name: String,
         num_threads: u8,
@@ -100,7 +94,6 @@ impl fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
-/// Short form for logs (required by openraft for log payloads).
 impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -186,8 +179,6 @@ impl LbState {
         }
 
         let port = match (kind, port) {
-            // Ports used by the balancer nodes themselves are per-node settings,
-            // so they are checked by the proposing node, not here.
             (_, Some(0)) => return Err(CommandError::InvalidPort(0)),
             (_, Some(port)) => port,
             (WorkerKind::Managed { .. }, None) => {
@@ -284,13 +275,11 @@ mod tests {
         let mut state = LbState::new(LoadBalancingPolicy::RoundRobin);
         assert_eq!(state.apply(managed(1, HOST_A, None)), added(1, HOST_A, FIRST_WORKER_PORT));
         assert_eq!(state.apply(managed(1, HOST_A, None)), added(2, HOST_A, FIRST_WORKER_PORT + 1));
-        // Another host has its own port range.
         assert_eq!(state.apply(managed(2, HOST_B, None)), added(3, HOST_B, FIRST_WORKER_PORT));
 
         state.apply(Command::CloseWorker(1)).unwrap();
         state.apply(Command::RemoveWorker(1)).unwrap();
 
-        // Port is reused, id is not.
         assert_eq!(state.apply(managed(1, HOST_A, None)), added(4, HOST_A, FIRST_WORKER_PORT));
     }
 
@@ -316,7 +305,6 @@ mod tests {
         );
         assert_eq!(state.workers.len(), 1);
 
-        // Same port on a different host is fine.
         assert!(state.apply(managed(2, HOST_B, Some(4000))).is_ok());
     }
 
@@ -340,7 +328,7 @@ mod tests {
         assert_eq!(state.apply(Command::RemoveWorker(9)), Err(CommandError::UnknownWorker(9)));
 
         state.apply(Command::CloseWorker(1)).unwrap();
-        state.apply(Command::CloseWorker(1)).unwrap(); // idempotent
+        state.apply(Command::CloseWorker(1)).unwrap();
         assert_eq!(state.apply(Command::RemoveWorker(1)), Ok(CommandResponse::Done));
         assert!(state.workers.is_empty());
     }

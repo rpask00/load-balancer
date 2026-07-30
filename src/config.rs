@@ -3,49 +3,34 @@ use clap::Parser;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
-// Cluster-wide settings. They feed the deterministic state machine (port
-// assignment in `LbState::apply`), so every node must use the same values;
-// that's why they are constants and not per-node flags.
 pub const FIRST_WORKER_PORT: u16 = 3000;
 pub const MAX_WORKERS_COUNT: u16 = 1000;
 
-/// Per-node settings.
 #[derive(Parser, Debug, Clone)]
 #[command(name = "load_balancer", about = "HTTP load balancer node")]
 pub struct NodeConfig {
-    /// Unique id of this node in the cluster
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 1, help = "Unique id of this node in the cluster")]
     pub node_id: NodeId,
 
-    /// Address this node listens on; its worker processes bind to it too.
-    /// Must be a concrete address other nodes can reach.
-    #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+    #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST), help = "Address this node listens on; its worker processes bind to it too. Must be a concrete address other nodes can reach")]
     pub host: IpAddr,
 
-    /// Port for client traffic and the admin API
-    #[arg(long, default_value_t = 1337)]
+    #[arg(long, default_value_t = 1337, help = "Port for client traffic and the admin API")]
     pub port: u16,
 
-    /// Internal port for Raft RPCs between nodes and cluster administration
-    /// (`/raft/*`, `/cluster/*`)
-    #[arg(long, default_value_t = 21001)]
+    #[arg(long, default_value_t = 21001, help = "Internal port for Raft RPCs between nodes and cluster administration (`/raft/*`, `/cluster/*`)")]
     pub raft_port: u16,
 
-    /// Join the cluster reachable at this raft address (any member, e.g.
-    /// 127.0.0.1:21001) instead of starting a new one-node cluster
-    #[arg(long, value_name = "RAFT_ADDR")]
+    #[arg(long, value_name = "RAFT_ADDR", help = "Join the cluster reachable at this raft address (any member, e.g. 127.0.0.1:21001) instead of starting a new one-node cluster")]
     pub join: Option<SocketAddr>,
 
-    /// Number of worker processes started at boot
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = 25, help = "Number of worker processes started at boot")]
     pub workers: u16,
 
-    /// Run without the TUI (logs also go to stderr); stop with Ctrl+C or SIGTERM
-    #[arg(long)]
+    #[arg(long, help = "Run without the TUI (logs also go to stderr); stop with Ctrl+C or SIGTERM")]
     pub headless: bool,
 
-    /// Log file
-    #[arg(long, default_value = "tui.log")]
+    #[arg(long, default_value = "tui.log", help = "Log file")]
     pub log_file: PathBuf,
 }
 

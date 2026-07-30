@@ -1,19 +1,3 @@
-//! Internal HTTP server of a node, on its Raft port (separate from client
-//! traffic, so no proxied path can collide with it):
-//!
-//! - `POST /raft/{append,vote,pre-vote,snapshot,transfer-leader}`: Raft RPCs
-//!   from other nodes (see [`super::network`]),
-//! - `POST /cluster/init`: make this node a one-node cluster (or the given
-//!   members),
-//! - `POST /cluster/join`: add a node as a voter in one step (used by
-//!   `--join`; on a follower: `421` with the leader),
-//! - `POST /cluster/add-learner`: replicate the log to a new node,
-//! - `POST /cluster/change-membership`: set the voters,
-//! - `GET  /cluster/metrics`: this node's Raft view (role, term, leader, ...),
-//! - `GET  /cluster/state`: this node's copy of the replicated `LbState`,
-//! - `POST /cluster/write`: propose a raw `Command` (for testing until all
-//!   writes go through Raft).
-
 use super::network::AppendReply;
 use super::{node_info, Raft, SnapshotData, TypeConfig};
 use crate::load_balancer::state::{Command, NodeId};
@@ -62,8 +46,6 @@ pub fn router(app: AppState) -> Router {
         .with_state(app)
 }
 
-// --- Raft RPCs: hand the request to the local Raft, reply with its Result ---
-
 async fn append(
     State(app): State<AppState>,
     Json(req): Json<openraft::raft::AppendEntriesRequest<C>>,
@@ -107,8 +89,6 @@ async fn transfer_leader(
     Json(result).into_response()
 }
 
-// --- Cluster administration ---
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NodeAddr {
     pub node_id: NodeId,
@@ -116,8 +96,6 @@ pub struct NodeAddr {
     pub http_addr: SocketAddr,
 }
 
-/// Errors carry openraft's error as JSON: `409` when the request was refused
-/// (e.g. already initialized), `503` when Raft has stopped.
 fn raft_error<E: Serialize>(e: RaftError<C, E>) -> Response {
     let status = match &e {
         RaftError::APIError(_) => StatusCode::CONFLICT,
@@ -126,7 +104,6 @@ fn raft_error<E: Serialize>(e: RaftError<C, E>) -> Response {
     (status, Json(e)).into_response()
 }
 
-/// Body: optional list of members; empty means "just this node".
 async fn init(State(app): State<AppState>, body: axum::body::Bytes) -> Response {
     let members: Vec<NodeAddr> = if body.is_empty() {
         vec![]
@@ -151,8 +128,6 @@ async fn init(State(app): State<AppState>, body: axum::body::Bytes) -> Response 
     }
 }
 
-/// Adds the node as a learner, waits until it has caught up, then makes it a
-/// voter. Idempotent for a node that is already a member.
 async fn join(State(app): State<AppState>, Json(node): Json<NodeAddr>) -> Response {
     let info = node_info(node.raft_addr, node.http_addr);
     if let Err(e) = app.raft.add_learner(node.node_id, info, true).await {
@@ -166,7 +141,6 @@ async fn join(State(app): State<AppState>, Json(node): Json<NodeAddr>) -> Respon
     }
 }
 
-/// Like [`raft_error`], but "not the leader" becomes `421` with the leader.
 fn client_write_error(e: RaftError<C, ClientWriteError<C>>) -> Response {
     match e {
         RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => {
@@ -176,7 +150,6 @@ fn client_write_error(e: RaftError<C, ClientWriteError<C>>) -> Response {
     }
 }
 
-/// Blocks until the learner has caught up with the log.
 async fn add_learner(State(app): State<AppState>, Json(node): Json<NodeAddr>) -> Response {
     let info = node_info(node.raft_addr, node.http_addr);
     match app.raft.add_learner(node.node_id, info, true).await {
@@ -185,7 +158,6 @@ async fn add_learner(State(app): State<AppState>, Json(node): Json<NodeAddr>) ->
     }
 }
 
-/// Body: the complete set of voter ids, e.g. `[1, 2, 3]`.
 async fn change_membership(
     State(app): State<AppState>,
     Json(voters): Json<BTreeSet<NodeId>>,
@@ -209,9 +181,6 @@ async fn state(State(app): State<AppState>) -> Response {
     }
 }
 
-/// Proposes a command; succeeds only on the leader. Returns the state
-/// machine's result (`{"Ok": ...}` or `{"Err": ...}`). On a follower:
-/// `421 Misdirected Request` with the leader in the body.
 async fn write(State(app): State<AppState>, Json(command): Json<Command>) -> Response {
     match app.raft.client_write(command).await {
         Ok(response) => Json(response.data).into_response(),

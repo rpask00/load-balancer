@@ -16,7 +16,6 @@ use ratatui::{
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let cluster = app.cluster_status();
-    // Borders (2) + header row (1) + one row per member.
     let cluster_height = cluster.members.len().max(1) as u16 + 3;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -91,7 +90,6 @@ fn render_header(f: &mut Frame, area: Rect, app: &mut App, cluster: &ClusterStat
     f.render_widget(options_btn, header_layout[4]);
 }
 
-/// E.g. "Leader, term 2, 3/3 voters" or "Follower, term 2, leader 1".
 fn cluster_summary(cluster: &ClusterStatus) -> String {
     let role = role_name(cluster.role);
     let term = cluster.term;
@@ -103,8 +101,6 @@ fn cluster_summary(cluster: &ClusterStatus) -> String {
     }
 }
 
-/// One row per cluster member: who leads, who votes, and (seen from the
-/// leader) whether each member keeps up with the log.
 fn render_cluster(f: &mut Frame, area: Rect, cluster: &ClusterStatus) {
     let header = Row::new(["Node", "Role", "HTTP", "Raft", "Replication"])
         .style(Style::default().fg(Color::Yellow).bold());

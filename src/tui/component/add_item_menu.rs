@@ -11,7 +11,6 @@ pub struct AddItemMenu {
     pub port_str: String,
     pub focused: InputField,
     pub port_error: bool,
-    /// Why the last submit failed, shown next to the port field.
     pub error: Option<String>,
     pub popup_area: Option<Rect>,
     pub name_input_area: Option<Rect>,
@@ -38,9 +37,6 @@ impl AddItemMenu {
         Self::default()
     }
 
-    /// Builds the command from the form, or records why it can't.
-    /// "3005" -> worker process run by this node, "10.0.0.5:8080" -> external
-    /// endpoint.
     pub fn command(&mut self, load_balancer: &LoadBalancer) -> Option<Command> {
         let target = match (self.port_str.parse::<u16>(), self.port_str.parse::<SocketAddr>()) {
             (Ok(port), _) => Ok(port),
@@ -52,7 +48,6 @@ impl AddItemMenu {
         };
 
         if self.name.is_empty() {
-            // Keep the popup open until a name is entered.
             self.fail("name is required");
             return None;
         }

@@ -1,17 +1,3 @@
-//! Raft consensus for the balancer cluster (openraft).
-//!
-//! The replicated log carries [`Command`]s. Every node applies committed
-//! commands to its [`LoadBalancer`](crate::load_balancer::load_balancer::LoadBalancer)
-//! through [`StateMachineStore`], so all nodes end up with the same `LbState`.
-//!
-//! - [`log_store`]: in-memory Raft log and vote,
-//! - [`state_machine`]: applies commands, builds and installs snapshots,
-//! - [`network`]: Raft RPCs to other nodes over HTTP (reqwest),
-//! - [`proposer`]: the write path: propose commands, forward to the leader,
-//! - [`status`]: a summary of the cluster for the TUI,
-//! - [`api`]: the internal HTTP server: Raft RPCs (`/raft/*`) and cluster
-//!   administration (`/cluster/*`).
-
 pub mod api;
 pub mod log_store;
 pub mod network;
@@ -28,29 +14,23 @@ use state_machine::StateMachineStore;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-/// What applying a command returns to the proposer.
 pub type CommandResult = Result<CommandResponse, CommandError>;
 
-/// Snapshots are the JSON-serialized `LbState`.
 pub type SnapshotData = std::io::Cursor<Vec<u8>>;
 
 openraft::declare_raft_types!(
     pub TypeConfig:
         D = Command,
         R = CommandResult,
-        // raft_addr: Raft RPCs and cluster admin; data: the node's client HTTP address.
         Node = openraft::NodeInfo,
 );
 
 pub type Raft = openraft::Raft<TypeConfig, StateMachineStore>;
 
-/// Membership entry for a node.
 pub fn node_info(raft_addr: SocketAddr, http_addr: SocketAddr) -> openraft::NodeInfo {
     openraft::NodeInfo::new(raft_addr, http_addr)
 }
 
-/// Creates this node's Raft instance (uninitialized; see [`bootstrap`] and
-/// [`join`]).
 pub async fn start(node_id: NodeId, load_balancer: SharedLoadBalancer) -> color_eyre::Result<Raft> {
     let config = openraft::Config {
         cluster_name: "load-balancer".into(),
@@ -74,8 +54,6 @@ pub async fn start(node_id: NodeId, load_balancer: SharedLoadBalancer) -> color_
     .map_err(|e| eyre!("failed to start Raft: {e}"))
 }
 
-/// Makes this node a one-node cluster (and its leader) unless it already
-/// belongs to one. Used when the node is started without `--join`.
 pub async fn bootstrap(
     raft: &Raft,
     node_id: NodeId,
@@ -93,9 +71,6 @@ pub async fn bootstrap(
     Ok(())
 }
 
-/// Asks the cluster reachable at `target` (any member's raft address) to add
-/// this node as a voter. Follows redirects to the leader and retries until it
-/// succeeds, e.g. while the target is still starting or electing a leader.
 pub async fn join(target: SocketAddr, me: api::NodeAddr) {
     let client = reqwest::Client::builder()
         .no_proxy()

@@ -10,8 +10,7 @@ struct Args {
     #[arg(short, long, default_value_t = 5)]
     batch_size: u16,
 
-    /// Balancer node to send the requests to
-    #[arg(short, long, default_value = "http://127.0.0.1:1337")]
+    #[arg(short, long, default_value = "http://127.0.0.1:1337", help = "Balancer node to send the requests to")]
     target: String,
 }
 

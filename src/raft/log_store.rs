@@ -1,9 +1,3 @@
-//! In-memory Raft log and vote storage.
-//!
-//! Not durable: a restarted node comes back with an empty log and must rejoin
-//! the cluster under a new node id (openraft forbids reusing the id of a node
-//! that loses its log). Persistent storage is a later step.
-
 use super::TypeConfig;
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogStorage};
@@ -90,7 +84,6 @@ impl RaftLogStorage<C> for LogStore {
         for entry in entries {
             inner.log.insert(entry.index(), entry);
         }
-        // Memory "flush" is immediate.
         callback.io_completed(Ok(()));
         Ok(())
     }

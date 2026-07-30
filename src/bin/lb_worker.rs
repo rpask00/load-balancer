@@ -13,16 +13,13 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser)]
 struct Args {
-    /// Address to listen on
-    #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+    #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST), help = "Address to listen on")]
     host: IpAddr,
 
-    /// Port to listen on
-    #[arg(short, long, default_value_t = 3000)]
+    #[arg(short, long, default_value_t = 3000, help = "Port to listen on")]
     port: u16,
 
-    /// Number of worker threads
-    #[arg(short, long, default_value_t = 1)]
+    #[arg(short, long, default_value_t = 1, help = "Number of worker threads")]
     num_threads: usize,
 }
 
@@ -36,8 +33,6 @@ async fn worker_handler(State(port): State<u16>, req: Request) -> String {
             .map(|pq| pq.as_str())
             .unwrap_or("/")
     );
-
-    // tokio::time::sleep(Duration::from_secs(1)).await;
 
     let sleep_time: u16 = rand::random::<u16>() % 800 + 200;
     std::thread::sleep(Duration::from_millis(sleep_time as u64));
@@ -67,8 +62,6 @@ fn main() {
             let mut stdin = BufReader::new(tokio::io::stdin());
             loop {
                 let mut line = String::new();
-                // EOF (0 bytes) means the balancer is gone: shut down instead
-                // of spinning on an empty read forever.
                 match stdin.read_line(&mut line).await {
                     Ok(0) | Err(_) => break,
                     Ok(_) if line == "shutdown\n" => break,

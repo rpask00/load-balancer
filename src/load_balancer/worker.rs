@@ -17,8 +17,6 @@ use tokio::task::spawn_blocking;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Runtime handle of a worker: an HTTP endpoint, plus the child process when
-/// this node is the one that runs it.
 pub struct Worker {
     pub id: WorkerId,
     pub name: String,
@@ -40,8 +38,6 @@ pub enum WorkerStatus {
 }
 
 impl Worker {
-    /// With `spawn_process`, starts an `lb_worker` process listening on
-    /// `spec.addr`; otherwise only connects to the address.
     pub fn new(id: WorkerId, spec: &WorkerSpec, spawn_process: bool) -> color_eyre::Result<Self> {
         let connector = HttpConnector::new();
         let client = Client::builder(TokioExecutor::new()).build(connector);
@@ -68,8 +64,6 @@ impl Worker {
         self.process.is_some()
     }
 
-    /// Forwards a client request to this worker: same method, headers, path
-    /// and query, with the URI pointed at the worker's address.
     pub async fn forward(&self, req: Request<Body>) -> color_eyre::Result<Response<Incoming>> {
         let (mut parts, body) = req.into_parts();
 
@@ -100,9 +94,6 @@ impl Worker {
         }
     }
 
-    /// Own process: an exited process is final (`NotResponding`). Endpoint
-    /// without a local process: probed over TCP, and it can recover.
-    /// Blocking (up to [`PROBE_TIMEOUT`]); don't call it under a lock.
     pub fn health_check(&self) {
         match &self.process {
             Some(child) => {
@@ -129,7 +120,6 @@ impl Worker {
         self.set_status(WorkerStatus::Closing)
     }
 
-    /// Stops the local process, if any, and marks the worker as closed.
     pub async fn shutdown(&self) -> color_eyre::Result<()> {
         if let Some(child) = self.process.clone() {
             spawn_blocking::<_, color_eyre::Result<()>>(move || {
@@ -175,11 +165,8 @@ fn spawn_worker_process(spec: &WorkerSpec) -> color_eyre::Result<Child> {
         .arg(spec.addr.port().to_string())
         .arg("--num-threads")
         .arg(spec.num_threads.to_string())
-        .stdin(Stdio::piped()); // open a pipe to child's stdin
+        .stdin(Stdio::piped());
 
-    // Own process group: Ctrl+C in the terminal reaches only the balancer,
-    // which then stops its workers gracefully. If the balancer dies, the
-    // worker sees EOF on stdin and exits on its own.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -189,9 +176,6 @@ fn spawn_worker_process(spec: &WorkerSpec) -> color_eyre::Result<Child> {
     Ok(command.spawn()?)
 }
 
-/// Location of the `lb_worker` binary: `LB_WORKER_PATH` if set, otherwise
-/// next to the currently running executable (cargo puts all binaries of the
-/// package in the same `target/<profile>/` directory).
 fn worker_binary_path() -> color_eyre::Result<PathBuf> {
     if let Some(path) = std::env::var_os("LB_WORKER_PATH") {
         return Ok(PathBuf::from(path));

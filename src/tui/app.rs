@@ -17,17 +17,12 @@ use std::sync::{Arc, RwLock};
 use tokio::runtime::Handle;
 
 pub struct App {
-    // app state vars
     pub table_state: TableState,
     pub load_balancer: Arc<RwLock<LoadBalancer>>,
-    /// Every change goes through Raft; `runtime` runs the proposal from this
-    /// (non-async) UI thread.
     proposer: Proposer,
     runtime: Handle,
     pub should_quit: bool,
-    /// Shown in the header, e.g. "node 1 @ 127.0.0.1:1337".
     pub node_label: String,
-    // sub-components
     pub main_menu: MainMenu,
     pub add_item_menu: Option<AddItemMenu>,
     pub options_menu: Option<Rect>,
@@ -63,10 +58,6 @@ impl App {
         self.add_item_menu = None;
     }
 
-    /// Proposes a change and waits until the cluster applied it. Blocks the
-    /// UI for that time (normally milliseconds; during an election up to the
-    /// proposal timeout). The load balancer lock must not be held here.
-    /// The cluster as this node sees it right now.
     pub fn cluster_status(&self) -> ClusterStatus {
         ClusterStatus::of(self.proposer.raft())
     }

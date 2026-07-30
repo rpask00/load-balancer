@@ -9,7 +9,6 @@ const AUTO_INDEX: usize = 3;
 pub struct ModeSelectMenu {
     pub selection_index: usize,
     pub menu_area: Option<Rect>,
-    /// Description of the mode active when the menu was opened.
     pub current_label: String,
 }
 
@@ -36,7 +35,6 @@ impl ModeSelectMenu {
         }
     }
 
-    /// Returns the chosen policy, or `None` when "Auto" is selected.
     pub fn selected(&self) -> Option<LoadBalancingPolicy> {
         match self.selection_index {
             0 => Some(LoadBalancingPolicy::RoundRobin),

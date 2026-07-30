@@ -42,8 +42,6 @@ async fn main() -> Result<()> {
 
     init_logging(&config)?;
 
-    // Bind first: a busy port should fail before workers are spawned and
-    // before the TUI takes over the terminal.
     let http_addr = config.http_addr();
     let listener = TcpListener::bind(http_addr)
         .await
@@ -80,8 +78,6 @@ async fn main() -> Result<()> {
 
     let proposer = Proposer::new(config.node_id, raft.clone(), Arc::clone(&load_balancer))?;
 
-    // Without --join this node starts (or already is) a one-node cluster;
-    // with --join it asks an existing cluster to add it.
     match config.join {
         None => raft::bootstrap(&raft, config.node_id, raft_addr, http_addr).await?,
         Some(target) => {
@@ -124,7 +120,6 @@ async fn main() -> Result<()> {
         .with_graceful_shutdown(stop)
         .await?;
 
-    // `shutdown` drives pruning itself from here on.
     for task in background {
         task.abort();
     }
@@ -148,7 +143,6 @@ fn init_logging(config: &NodeConfig) -> Result<()> {
 
     let mut loggers: Vec<Box<dyn SharedLogger>> =
         vec![WriteLogger::new(LevelFilter::Info, Config::default(), file)];
-    // With the TUI the terminal is taken, so logs go to the file only.
     if config.headless {
         loggers.push(TermLogger::new(
             LevelFilter::Info,
@@ -161,7 +155,6 @@ fn init_logging(config: &NodeConfig) -> Result<()> {
     CombinedLogger::init(loggers).wrap_err("failed to set up logging")
 }
 
-/// Ctrl+C, or SIGTERM on Unix.
 async fn termination_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -186,9 +179,6 @@ async fn termination_signal() {
     log::info!("Termination signal received, shutting down");
 }
 
-/// Proposes this node's demo workers once a leader is known. Each worker is
-/// owned by this node, so only this node starts its process; the others route
-/// to it.
 fn spawn_initial_workers(load_balancer: &SharedLoadBalancer, proposer: &Proposer, count: u16) {
     if count == 0 {
         return;
@@ -203,7 +193,6 @@ fn spawn_initial_workers(load_balancer: &SharedLoadBalancer, proposer: &Proposer
         }
 
         for t in 0..count {
-            // Chosen before proposing: the log must carry it (apply is deterministic).
             let num_threads: u8 = rand::random::<u8>() % 20 + 20;
             let name = format!("Node {} worker {}", proposer.node_id(), t + 1);
             let command = match load_balancer.read() {
@@ -217,13 +206,6 @@ fn spawn_initial_workers(load_balancer: &SharedLoadBalancer, proposer: &Proposer
     });
 }
 
-/// Background work:
-/// - pruning (closing/removing workers through Raft) every second,
-/// - the decision engine every 5 s, on the leader only, and only proposing
-///   when the policy would actually change (each proposal is a log entry),
-/// - the health check (own thread: TCP probes block).
-///
-/// Returns the async tasks so they can be stopped before shutdown.
 fn spawn_background_loops(
     load_balancer: &SharedLoadBalancer,
     proposer: &Proposer,

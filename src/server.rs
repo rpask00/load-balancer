@@ -1,5 +1,3 @@
-//! HTTP front of a balancer node: the admin API and the reverse proxy.
-
 use crate::load_balancer::load_balancer::LoadBalancer;
 use crate::load_balancer::state::{Command, CommandError};
 use crate::raft::proposer::Proposer;
@@ -21,8 +19,6 @@ pub struct ServerState {
     pub proposer: Proposer,
 }
 
-/// `POST /strategy` is the admin endpoint; every other request (including
-/// other methods on `/strategy`) is proxied to a worker.
 pub fn router(state: ServerState) -> Router {
     Router::new()
         .route("/strategy", post(set_strategy).fallback(proxy))
@@ -45,8 +41,6 @@ async fn proxy(State(state): State<ServerState>, req: Request) -> Response {
         Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     };
 
-    // `worker` (an Arc clone) stays alive until the response headers arrive;
-    // that's what the connection-based strategies count.
     match worker.forward(req).await {
         Ok(response) => response.map(Body::new),
         Err(e) => {
@@ -56,9 +50,6 @@ async fn proxy(State(state): State<ServerState>, req: Request) -> Response {
     }
 }
 
-/// Body: `{"strategy": "Round Robin" | "Least Connections" | "Least Load" | "Auto"}`.
-/// The Content-Type header isn't required. The change goes through Raft, so
-/// it applies to the whole cluster (forwarded to the leader if needed).
 async fn set_strategy(State(state): State<ServerState>, body: Bytes) -> Response {
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
 
@@ -77,11 +68,9 @@ async fn set_strategy(State(state): State<ServerState>, body: Bytes) -> Response
 
     match state.proposer.propose(command).await {
         Ok(_) => (StatusCode::OK, "ok").into_response(),
-        // Rejected by the state machine.
         Err(e) if e.downcast_ref::<CommandError>().is_some() => {
             error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
-        // No leader / cluster unavailable.
         Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     }
 }

@@ -1,11 +1,3 @@
-//! End-to-end test of a 3-node cluster: real `load_balancer` and `lb_worker`
-//! processes on 127.0.0.11-13 (Linux routes all of 127.0.0.0/8 to `lo`).
-//!
-//! Ignored by default because it starts 6 processes and takes ~15 s:
-//!
-//! ```text
-//! cargo test --test cluster -- --ignored
-//! ```
 #![cfg(target_os = "linux")]
 
 use serde_json::Value;
@@ -23,7 +15,6 @@ fn host(id: u64) -> String {
     format!("127.0.0.{}", 10 + id)
 }
 
-/// A node process. Stopped with SIGTERM (graceful) when dropped.
 struct Node {
     id: u64,
     child: Option<Child>,
@@ -48,7 +39,6 @@ impl Node {
         }
     }
 
-    /// SIGKILL: a crash, nothing is cleaned up by the node itself.
     fn crash(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -56,7 +46,6 @@ impl Node {
         }
     }
 
-    /// SIGTERM and wait; returns whether it exited successfully.
     fn stop(&mut self) -> bool {
         let Some(mut child) = self.child.take() else {
             return true;
@@ -120,7 +109,6 @@ impl Client {
     }
 }
 
-/// Polls `check` until it returns true or `timeout` passes.
 async fn eventually<F, Fut>(timeout: Duration, mut check: F) -> bool
 where
     F: FnMut() -> Fut,
@@ -176,7 +164,6 @@ async fn three_node_cluster() {
             .unwrap(),
     );
 
-    // Node 1 bootstraps; node 3 joins through node 2 (redirected to the leader).
     let mut nodes = vec![Node::start(1, None, &log_dir)];
     assert!(
         eventually(Duration::from_secs(10), || async { client.leader(1).await == Some(1) }).await,
@@ -185,8 +172,6 @@ async fn three_node_cluster() {
     nodes.push(Node::start(2, Some(1), &log_dir));
     nodes.push(Node::start(3, Some(2), &log_dir));
 
-    // 1. Every node has the same registry: one worker owned by each node,
-    //    listening on that node's host.
     let expected: Vec<(u64, String)> = IDS.iter().map(|&id| (id, format!("{}:3000", host(id)))).collect();
     let same_registry = eventually(Duration::from_secs(30), || async {
         let mut all = true;
@@ -201,13 +186,11 @@ async fn three_node_cluster() {
     let voters = client.cluster(1, "metrics").await.unwrap()["membership_config"]["membership"]["configs"].clone();
     assert_eq!(voters, serde_json::json!([[1, 2, 3]]));
 
-    // 2. Any node proxies to the shared workers.
     for id in IDS {
         let (status, body) = client.proxy(id).await.expect("proxy request failed");
         assert_eq!(status, 200, "proxy via node {id}: {body}");
     }
 
-    // 3. A change made on a follower applies everywhere.
     let leader = client.leader(1).await.unwrap();
     let follower = IDS.into_iter().find(|&id| id != leader).unwrap();
     assert_eq!(client.set_strategy(follower, "Round Robin").await, Some(200));
@@ -222,8 +205,6 @@ async fn three_node_cluster() {
     .await;
     assert!(applied, "strategy change didn't reach every node");
 
-    // 4. The leader crashes: the others elect a new one and keep accepting
-    //    changes.
     nodes.iter_mut().find(|n| n.id == leader).unwrap().crash();
     let rest: Vec<u64> = IDS.into_iter().filter(|&id| id != leader).collect();
     let new_leader = eventually(Duration::from_secs(15), || async {
@@ -234,7 +215,6 @@ async fn three_node_cluster() {
     assert!(new_leader, "no new leader after the crash");
 
     assert_eq!(client.set_strategy(rest[1], "Least Load").await, Some(200));
-    // Followers apply a committed entry on the next heartbeat, so wait.
     let applied = eventually(Duration::from_secs(5), || async {
         let mut all = true;
         for id in &rest {
@@ -245,9 +225,6 @@ async fn three_node_cluster() {
     .await;
     assert!(applied, "change after the failover didn't reach both nodes");
 
-    // 5. A follower shut down gracefully takes its worker out of the
-    //    registry. (Not the leader: with one node already gone, the last
-    //    node would have no majority left to learn about the final commit.)
     let remaining = client.leader(rest[0]).await.unwrap();
     let stopping = rest.iter().copied().find(|&id| id != remaining).unwrap();
     let pos = nodes.iter().position(|n| n.id == stopping).unwrap();
@@ -270,4 +247,3 @@ async fn three_node_cluster() {
     }
     let _ = std::fs::remove_dir_all(&log_dir);
 }
-

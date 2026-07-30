@@ -1,6 +1,3 @@
-//! Raft state machine: applies committed [`Command`]s to the node's
-//! `LoadBalancer` (state + runtime reconcile) and snapshots its `LbState`.
-
 use super::{CommandResult, SnapshotData, TypeConfig};
 use crate::load_balancer::state::{CommandResponse, LbState};
 use crate::server::SharedLoadBalancer;
@@ -50,8 +47,6 @@ impl RaftSnapshotBuilder<C> for StateMachineStore {
     type SnapshotData = SnapshotData;
 
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<C, SnapshotData>, io::Error> {
-        // Holding `inner` keeps `last_applied` and the state in step: `apply`
-        // needs the same lock.
         let mut inner = self.inner.lock().await;
 
         let data = {
@@ -173,7 +168,6 @@ mod tests {
         Ok((EntryOf::<C>::new_normal(log_id::<C>(1, 1, index), command), None))
     }
 
-    // External workers only: no processes are started.
     fn commands() -> Vec<Command> {
         vec![
             Command::AddWorker {
@@ -186,7 +180,7 @@ mod tests {
             Command::SetStrategy(LoadBalancingPolicy::RoundRobin),
             Command::AddWorker {
                 name: "b".into(),
-                num_threads: 0, // rejected by the state machine, still applied as a no-op
+                num_threads: 0,
                 kind: WorkerKind::External,
                 host: "10.0.0.6".parse().unwrap(),
                 port: Some(8080),

@@ -1,6 +1,3 @@
-//! The single write path of a node: every state change is proposed to Raft
-//! and takes effect only once it is committed and applied on all nodes.
-
 use super::{CommandResult, Raft, TypeConfig};
 use crate::load_balancer::state::{Command, CommandResponse, NodeId};
 use crate::server::SharedLoadBalancer;
@@ -13,7 +10,6 @@ use tokio::time::{sleep, Instant};
 
 type C = TypeConfig;
 
-/// How long a proposal keeps retrying while there is no leader (election).
 const PROPOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_millis(200);
 
@@ -54,7 +50,6 @@ impl Proposer {
         self.raft.metrics().borrow_watched().current_leader
     }
 
-    /// Waits until some node is known to be the leader.
     pub async fn wait_for_leader(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.current_leader().is_none() {
@@ -66,12 +61,6 @@ impl Proposer {
         true
     }
 
-    /// Proposes `command` and waits until it is applied. On a follower the
-    /// command is forwarded to the leader. While there is no leader (e.g.
-    /// during an election) it retries for up to [`PROPOSE_TIMEOUT`].
-    ///
-    /// Must not be called while holding the load balancer lock: applying the
-    /// command needs it.
     pub async fn propose(&self, command: Command) -> color_eyre::Result<CommandResponse> {
         self.load_balancer
             .read()
@@ -99,8 +88,6 @@ impl Proposer {
         }
     }
 
-    /// Sends the command to the leader's `/cluster/write`. `None` means that
-    /// node is no longer the leader; the caller retries.
     async fn forward(&self, leader: &NodeInfo, command: &Command) -> color_eyre::Result<Option<CommandResult>> {
         let url = format!("http://{}/cluster/write", leader.raft_addr);
         let response = match self.http.post(&url).json_body(command)?.send().await {
@@ -133,8 +120,6 @@ impl Proposer {
     }
 }
 
-/// `RequestBuilder::json` needs reqwest's `json` feature; this does the same
-/// with serde_json.
 trait JsonBody: Sized {
     fn json_body<T: serde::Serialize>(self, value: &T) -> color_eyre::Result<Self>;
 }
