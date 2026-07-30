@@ -7,7 +7,7 @@ pub struct LeastLoadStrategy {}
 
 impl LoadBalancingStrategy for LeastLoadStrategy {
     fn policy(&self) -> LoadBalancingPolicy {
-        LoadBalancingPolicy::LeastConnections
+        LoadBalancingPolicy::LeastLoad
     }
 
     fn new() -> Self {

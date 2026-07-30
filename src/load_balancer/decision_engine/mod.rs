@@ -17,6 +17,6 @@ pub trait DecisionEngine: Send + Sync {
             }
         }
 
-        let _ = load_balancer.set_strategy(final_strategy);
+        let _ = load_balancer.set_auto_strategy(final_strategy);
     }
 }

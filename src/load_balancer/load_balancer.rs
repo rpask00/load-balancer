@@ -8,12 +8,15 @@ use color_eyre::eyre::eyre;
 use hyper::body::Incoming;
 use std::collections::VecDeque;
 use std::str::FromStr;
-use std::sync::Arc;
-use tokio::time::sleep;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 pub struct LoadBalancer {
     pub workers: Vec<Arc<Worker>>,
     pub strategy: Box<dyn LoadBalancingStrategy>,
+    /// When `true`, the decision engine is allowed to switch strategies.
+    /// A manual selection (TUI or `POST /strategy`) turns it off.
+    pub auto_strategy: bool,
     strategy_registry: StrategyRegistry,
     ports_pool: VecDeque<u16>,
 }
@@ -29,6 +32,7 @@ impl LoadBalancer {
         Ok(LoadBalancer {
             workers: vec![],
             strategy,
+            auto_strategy: true,
             strategy_registry,
             ports_pool: (FIRST_WORKER_PORT..FIRST_WORKER_PORT + MAX_WORKERS_COUNT).collect(),
         })
@@ -69,10 +73,16 @@ impl LoadBalancer {
             .or_else(|| self.ports_pool.pop_front())
             .ok_or_else(|| eyre!("No available ports to spawn new worker"))?;
 
-        let worker = Worker::new(name, port, num_threads)?;
-        self.workers.push(Arc::new(worker));
-
-        Ok(())
+        match Worker::new(name, port, num_threads) {
+            Ok(worker) => {
+                self.workers.push(Arc::new(worker));
+                Ok(())
+            }
+            Err(e) => {
+                self.ports_pool.push_front(port);
+                Err(e)
+            }
+        }
     }
 
     pub fn close_worker(&mut self, worker_index: usize) {
@@ -82,13 +92,43 @@ impl LoadBalancer {
         }
     }
 
+    pub fn close_all_workers(&self) -> color_eyre::Result<()> {
+        for worker in &self.workers {
+            worker.close()?;
+        }
+        Ok(())
+    }
+
     pub fn health_check(&self) {
         for worker in &self.workers {
             worker.health_check();
         }
     }
 
+    /// Manual strategy selection. Disables automatic strategy switching.
     pub fn set_strategy(&mut self, strategy: LoadBalancingPolicy) -> color_eyre::Result<()> {
+        self.apply_strategy(strategy)?;
+        self.auto_strategy = false;
+        Ok(())
+    }
+
+    pub fn enable_auto_strategy(&mut self) {
+        self.auto_strategy = true;
+    }
+
+    pub fn set_auto_strategy(&mut self, strategy: LoadBalancingPolicy) -> color_eyre::Result<()> {
+        if !self.auto_strategy {
+            return Ok(());
+        }
+        self.apply_strategy(strategy)
+    }
+
+    fn apply_strategy(&mut self, strategy: LoadBalancingPolicy) -> color_eyre::Result<()> {
+        // Don't rebuild an identical strategy (would reset e.g. Round Robin state).
+        if self.strategy.policy() == strategy {
+            return Ok(());
+        }
+
         self.strategy = self
             .strategy_registry
             .build(&strategy)
@@ -96,27 +136,46 @@ impl LoadBalancer {
         Ok(())
     }
 
-    pub async fn prune_workers(&mut self) {
-        let closed_workers = self.workers.extract_if(.., |worker| {
-            !worker.is_running() && Arc::strong_count(worker) == 1
-        });
-
-        for worker in closed_workers {
-            let _ = worker.shutdown().await;
-            self.ports_pool.push_back(worker.port);
-        }
+    pub fn take_closed_workers(&mut self) -> Vec<Arc<Worker>> {
+        self.workers
+            .extract_if(.., |worker| {
+                !worker.is_running() && Arc::strong_count(worker) == 1
+            })
+            .collect()
     }
 
-    pub async fn exit(&mut self) -> color_eyre::Result<()> {
-        for worker in &mut self.workers {
-            worker.close()?;
+    pub fn release_port(&mut self, port: u16) {
+        self.ports_pool.push_back(port);
+    }
+}
+
+fn lock_err<E: std::fmt::Display>(e: E) -> color_eyre::Report {
+    eyre!("load balancer lock poisoned: {e}")
+}
+
+pub async fn prune_workers(load_balancer: &RwLock<LoadBalancer>) -> color_eyre::Result<()> {
+    let closed_workers = load_balancer.write().map_err(lock_err)?.take_closed_workers();
+
+    for worker in closed_workers {
+        if let Err(e) = worker.shutdown().await {
+            log::error!("Failed to shut down {}: {}", worker.name, e);
+        }
+        load_balancer.write().map_err(lock_err)?.release_port(worker.port);
+    }
+
+    Ok(())
+}
+
+pub async fn shutdown(load_balancer: &RwLock<LoadBalancer>) -> color_eyre::Result<()> {
+    load_balancer.read().map_err(lock_err)?.close_all_workers()?;
+
+    loop {
+        prune_workers(load_balancer).await?;
+
+        if load_balancer.read().map_err(lock_err)?.workers.is_empty() {
+            return Ok(());
         }
 
-        while !self.workers.is_empty() {
-            self.prune_workers().await;
-            sleep(std::time::Duration::from_millis(100)).await;
-        }
-
-        Ok(())
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

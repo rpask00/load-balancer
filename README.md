@@ -86,8 +86,9 @@ This crate produces three binaries:
 
 ## How it works
 
-1. **Workers as child processes.** Each `Worker` shells out to
-   `./target/debug/lb_worker` with `--port` and `--num-threads`. The worker is a
+1. **Workers as child processes.** Each `Worker` launches the `lb_worker`
+   binary (looked up next to the running executable, or at `LB_WORKER_PATH`)
+   with `--port` and `--num-threads`. The worker is a
    small `axum` server that echoes the method/path it received and sleeps for a
    random interval to simulate work. The balancer talks to it over HTTP and
    shuts it down by writing `shutdown\n` to its stdin.
@@ -98,9 +99,11 @@ This crate produces three binaries:
    produced by a `StrategyRegistry` keyed on `LoadBalancingPolicy`. The "load"
    signals (connection counts) are approximated using each worker's `Arc`
    strong-reference count.
-4. **Background loops.** Separate threads run a periodic health check (every
-   ~5s), worker pruning + port reclamation (driven from the TUI loop, ~1s), and
-   the decision engine that re-applies a strategy (every ~5s).
+4. **Background loops.** A periodic health check (every ~5s), worker pruning +
+   port reclamation (a tokio task, ~1s; the lock is not held while waiting for
+   a worker process to exit), and the decision engine that re-applies a
+   strategy (every ~5s) while auto mode is on. A manual strategy choice turns
+   auto mode off until you select "Auto" again.
 5. **TUI.** The dashboard renders the worker table and lets you add/delete
    workers and change the active mode using the keyboard or mouse.
 
@@ -117,8 +120,9 @@ This crate produces three binaries:
 ## Build
 
 Build everything first — the balancer launches the **already-compiled**
-`lb_worker` binary at `./target/debug/lb_worker`, so it must exist before you
-start the balancer:
+`lb_worker` binary from the same directory as its own executable (e.g.
+`target/debug/`), so it must exist before you start the balancer. `cargo run`
+only builds the selected binary, so run a full build first:
 
 ```bash
 cargo build
@@ -136,6 +140,12 @@ cargo run
 
 The balancer listens on `http://127.0.0.1:1337` by default. Workers are assigned
 ports starting at `3000`.
+
+To use a worker binary from a different location, set `LB_WORKER_PATH`:
+
+```bash
+LB_WORKER_PATH=/path/to/lb_worker cargo run --bin load_balancer
+```
 
 ### Send traffic
 
@@ -166,7 +176,13 @@ curl -X POST http://127.0.0.1:1337/strategy \
   -d '{"strategy": "Round Robin"}'
 ```
 
-Accepted strategy names: `Round Robin`, `Least Connections`, `Least Load`.
+Accepted strategy names: `Round Robin`, `Least Connections`, `Least Load`,
+and `Auto`.
+
+By default the balancer starts in **auto mode**: the decision engine picks the
+strategy every ~5s. Choosing a specific strategy turns auto mode off, so your
+choice sticks; send `{"strategy": "Auto"}` to hand control back to the
+decision engine. The TUI header shows `(auto)` while auto mode is on.
 
 Or change it from the TUI (see below).
 
@@ -184,7 +200,7 @@ Or change it from the TUI (see below).
 numeric port, `Enter` to submit, `Esc` to cancel.
 
 **Options / mode menu:** opens the strategy selector so you can switch between
-Round Robin / Least Connections / Least Load.
+Round Robin / Least Connections / Least Load, or back to Auto.
 
 ## Configuration
 

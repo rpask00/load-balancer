@@ -1,5 +1,4 @@
 use crate::load_balancer::load_balancer::LoadBalancer;
-use crate::load_balancer::strategy::LoadBalancingPolicy;
 use crate::tui::component::{
     add_item_menu::AddItemMenu, main_menu::MainMenu, mode_select_menu::ModeSelectMenu,
     ComponentAction, HandleEvent,
@@ -17,7 +16,6 @@ pub struct App {
     // app state vars
     pub table_state: TableState,
     pub load_balancer: Arc<RwLock<LoadBalancer>>,
-    pub current_mode: LoadBalancingPolicy,
     pub should_quit: bool,
     // sub-components
     pub main_menu: MainMenu,
@@ -30,7 +28,6 @@ impl App {
     pub fn new(load_balancer: Arc<RwLock<LoadBalancer>>) -> Self {
         Self {
             table_state: TableState::default().with_selected(Some(0)),
-            current_mode: LoadBalancingPolicy::RoundRobin,
             should_quit: false,
             load_balancer,
             main_menu: MainMenu::new(),
@@ -88,22 +85,27 @@ impl App {
     }
 
     pub fn open_mode_select(&mut self) {
-        self.mode_selector_menu = Some(ModeSelectMenu::new(&self.current_mode));
+        let menu = match self.load_balancer.read() {
+            Ok(lb) => ModeSelectMenu::new(&lb.strategy.policy(), lb.auto_strategy),
+            Err(_) => return,
+        };
+        self.mode_selector_menu = Some(menu);
     }
 
     pub fn confirm_mode_selection(&mut self) {
-        if let Some(menu) = &mut self.mode_selector_menu {
-            menu.confirm(&mut self.current_mode);
+        if let Some(menu) = self.mode_selector_menu.take() {
+            let mut load_balancer = self
+                .load_balancer
+                .write()
+                .expect("Failed to lock load balancer for writing");
+
+            match menu.selected() {
+                Some(policy) => {
+                    let _ = load_balancer.set_strategy(policy);
+                }
+                None => load_balancer.enable_auto_strategy(),
+            }
         }
-
-        let mut load_balancer = self
-            .load_balancer
-            .write()
-            .expect("Failed to lock load balancer for writing");
-
-        let _ = load_balancer.set_strategy(self.current_mode.clone());
-
-        self.mode_selector_menu = None;
     }
 
     pub fn cancel_mode_selection(&mut self) {

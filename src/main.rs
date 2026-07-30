@@ -13,7 +13,7 @@ use hyper_util::rt::TokioIo;
 use load_balancer::config::PORT;
 use load_balancer::load_balancer::decision_engine::engine1::Engine1;
 use load_balancer::load_balancer::decision_engine::DecisionEngine;
-use load_balancer::load_balancer::load_balancer::LoadBalancer;
+use load_balancer::load_balancer::load_balancer::{self as lb, LoadBalancer};
 use load_balancer::load_balancer::strategy::LoadBalancingPolicy;
 use load_balancer::tui::app::App;
 use load_balancer::tui::ui::draw;
@@ -25,7 +25,7 @@ use std::fs::File;
 use std::str::FromStr;
 use std::sync::RwLock;
 use std::thread::{sleep, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{net::TcpListener, task};
 
@@ -70,12 +70,14 @@ async fn set_strategy_handler(
         .as_str()
         .ok_or(eyre!("Strategy not found in request body!"))?;
 
-    let strategy = LoadBalancingPolicy::from_str(strategy_name)?;
+    let mut load_balancer = load_balancer.write().map_err(|e| eyre!(e.to_string()))?;
 
-    load_balancer
-        .write()
-        .map_err(|e| eyre!(e.to_string()))?
-        .set_strategy(strategy)?;
+    if strategy_name.eq_ignore_ascii_case("auto") {
+        load_balancer.enable_auto_strategy();
+    } else {
+        load_balancer.set_strategy(LoadBalancingPolicy::from_str(strategy_name)?)?;
+    }
+    drop(load_balancer);
 
     Ok(Response::builder().status(200).body(
         Full::new(Bytes::from("ok"))
@@ -84,7 +86,6 @@ async fn set_strategy_handler(
     )?)
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::main]
 async fn main() -> io::Result<()> {
     WriteLogger::init(
@@ -107,10 +108,13 @@ async fn main() -> io::Result<()> {
                 // sleep(Duration::from_secs(1));
                 let num_threads: u8 = rand::random::<u8>() % 20 + 20;
 
-                let _ = load_balancer
+                if let Err(e) = load_balancer
                     .write()
                     .expect("Could not get write lock on load_balancer")
-                    .spawn_worker(num_threads, format!("Worker {}", t + 1), None);
+                    .spawn_worker(num_threads, format!("Worker {}", t + 1), None)
+                {
+                    log::error!("Failed to spawn worker: {e}");
+                }
             }
         }
     });
@@ -124,27 +128,14 @@ async fn main() -> io::Result<()> {
             let backend = CrosstermBackend::new(stdout);
             let mut terminal = Terminal::new(backend)?;
 
-            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-
             let mut app = App::new(Arc::clone(&load_balancer));
 
-            let mut prune_throttle = Instant::now();
             while !app.should_quit {
                 terminal.draw(|f| draw(f, &mut app))?;
 
                 while event::poll(Duration::from_millis(1)).unwrap_or(false) {
                     if let Ok(event) = event::read() {
                         let _ = app.handle_event(event);
-                    }
-                }
-
-                if prune_throttle.elapsed() > Duration::from_secs(1) {
-                    if let Ok(mut load_balancer) = load_balancer.try_write() {
-                        runtime.block_on(async {
-                            load_balancer.prune_workers().await;
-                        });
-
-                        prune_throttle = Instant::now();
                     }
                 }
             }
@@ -161,11 +152,28 @@ async fn main() -> io::Result<()> {
         }
     });
 
+    task::spawn({
+        let load_balancer = Arc::clone(&load_balancer);
+        async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                if let Err(e) = lb::prune_workers(&load_balancer).await {
+                    log::error!("Pruning workers failed: {e}");
+                }
+            }
+        }
+    });
+
     let _ = std::thread::spawn({
         let load_balancer = Arc::clone(&load_balancer);
         move || loop {
-            if let Ok(load_balancer) = load_balancer.try_read() {
-                load_balancer.health_check();
+            match load_balancer.read() {
+                Ok(load_balancer) => load_balancer.health_check(),
+                Err(e) => {
+                    log::error!("Health check stopped: {e}");
+                    break;
+                }
             }
             sleep(Duration::from_secs(5));
         }
@@ -177,8 +185,12 @@ async fn main() -> io::Result<()> {
 
         move || loop {
             sleep(Duration::from_secs(5));
-            if let Ok(mut load_balancer) = load_balancer.try_write() {
-                decision_engine.select_strategy(&mut load_balancer);
+            match load_balancer.write() {
+                Ok(mut load_balancer) => decision_engine.select_strategy(&mut load_balancer),
+                Err(e) => {
+                    log::error!("Decision engine stopped: {e}");
+                    break;
+                }
             }
         }
     });
@@ -210,9 +222,9 @@ async fn main() -> io::Result<()> {
         }
     }
 
-    if let Ok(mut load_balancer) = load_balancer.write() {
-        println!("Waiting for workers to exit...");
-        let _ = load_balancer.exit().await;
+    println!("Waiting for workers to exit...");
+    if let Err(e) = lb::shutdown(&load_balancer).await {
+        eprintln!("Failed to shut down workers cleanly: {e}");
     }
 
     Ok(())

@@ -48,6 +48,7 @@ fn render_header(f: &mut Frame, area: Rect, app: &mut App) {
     app.main_menu.options_button_area = Some(header_layout[4]);
 
     let current_mode = match app.load_balancer.read() {
+        Ok(lb) if lb.auto_strategy => format!("{} (auto)", lb.strategy.policy()),
         Ok(lb) => lb.strategy.policy().to_string(),
         Err(_) => String::from(""),
     };
@@ -268,10 +269,11 @@ fn render_mode_select_popup(f: &mut Frame, app: &mut App) {
                 Constraint::Length(3),
                 Constraint::Length(3),
                 Constraint::Length(3),
+                Constraint::Length(3),
             ])
             .split(inner);
 
-        let current_text = format!("Mode: {}", &app.current_mode);
+        let current_text = format!("Mode: {}", menu.current_label);
         let current = Paragraph::new(current_text).style(Style::default().fg(Color::Green).bold());
         f.render_widget(current, layout[0]);
 
@@ -322,6 +324,22 @@ fn render_mode_select_popup(f: &mut Frame, app: &mut App) {
         f.render_widget(rr, layout[2]);
         f.render_widget(lc, layout[3]);
         f.render_widget(ll, layout[4]);
+
+        let auto_style = if menu.selection_index == 3 {
+            Style::default()
+                .fg(Color::Yellow)
+                .bold()
+                .add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        let auto = Paragraph::new(if menu.selection_index == 3 {
+            "▶ Auto (decision engine)"
+        } else {
+            "  Auto (decision engine)"
+        })
+        .style(auto_style);
+        f.render_widget(auto, layout[5]);
     }
 }
 

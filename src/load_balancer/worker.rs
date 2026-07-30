@@ -7,6 +7,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::{Client, Error};
 use hyper_util::rt::TokioExecutor;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, RwLock};
 use strum::Display;
@@ -35,7 +36,16 @@ impl Worker {
         let connector = HttpConnector::new();
         let client = Client::builder(TokioExecutor::new()).build(connector);
 
-        let child = Command::new("./target/debug/lb_worker")
+        let worker_path = worker_binary_path()?;
+        if !worker_path.is_file() {
+            return Err(eyre!(
+                "Worker binary not found at {}. Build it with `cargo build` \
+                 or point LB_WORKER_PATH to it.",
+                worker_path.display()
+            ));
+        }
+
+        let child = Command::new(&worker_path)
             .arg("--port")
             .arg(port.to_string())
             .arg("--num-threads")
@@ -92,12 +102,16 @@ impl Worker {
 
         spawn_blocking::<_, color_eyre::Result<()>>(move || {
             let mut child = child.write().map_err(|e| eyre!(e.to_string()))?;
-            child
+
+            let graceful = child
                 .stdin
                 .as_mut()
-                .ok_or(eyre!("Failed to open stdin for child process"))?
-                .write_all(b"shutdown\n")?;
+                .map(|stdin| stdin.write_all(b"shutdown\n").is_ok())
+                .unwrap_or(false);
 
+            if !graceful {
+                let _ = child.kill();
+            }
             child.wait()?;
 
             Ok(())
@@ -108,4 +122,13 @@ impl Worker {
 
         Ok(())
     }
+}
+
+fn worker_binary_path() -> color_eyre::Result<PathBuf> {
+    if let Some(path) = std::env::var_os("LB_WORKER_PATH") {
+        return Ok(PathBuf::from(path));
+    }
+
+    let exe = std::env::current_exe()?;
+    Ok(exe.with_file_name(format!("lb_worker{}", std::env::consts::EXE_SUFFIX)))
 }
