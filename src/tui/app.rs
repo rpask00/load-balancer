@@ -1,6 +1,7 @@
 use crate::load_balancer::load_balancer::LoadBalancer;
 use crate::load_balancer::state::{Command, CommandResponse};
 use crate::raft::proposer::Proposer;
+use crate::raft::status::ClusterStatus;
 use crate::tui::component::{
     add_item_menu::AddItemMenu, main_menu::MainMenu, mode_select_menu::ModeSelectMenu,
     ComponentAction, HandleEvent,
@@ -65,6 +66,11 @@ impl App {
     /// Proposes a change and waits until the cluster applied it. Blocks the
     /// UI for that time (normally milliseconds; during an election up to the
     /// proposal timeout). The load balancer lock must not be held here.
+    /// The cluster as this node sees it right now.
+    pub fn cluster_status(&self) -> ClusterStatus {
+        ClusterStatus::of(self.proposer.raft())
+    }
+
     fn propose(&self, command: Command) -> color_eyre::Result<CommandResponse> {
         self.runtime.block_on(self.proposer.propose(command))
     }

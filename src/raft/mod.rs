@@ -8,6 +8,7 @@
 //! - [`state_machine`]: applies commands, builds and installs snapshots,
 //! - [`network`]: Raft RPCs to other nodes over HTTP (reqwest),
 //! - [`proposer`]: the write path: propose commands, forward to the leader,
+//! - [`status`]: a summary of the cluster for the TUI,
 //! - [`api`]: the internal HTTP server: Raft RPCs (`/raft/*`) and cluster
 //!   administration (`/cluster/*`).
 
@@ -16,6 +17,7 @@ pub mod log_store;
 pub mod network;
 pub mod proposer;
 pub mod state_machine;
+pub mod status;
 
 use crate::load_balancer::state::{Command, CommandError, CommandResponse, NodeId};
 use crate::server::SharedLoadBalancer;

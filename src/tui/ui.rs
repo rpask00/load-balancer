@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use crate::load_balancer::state::WorkerKind;
 use crate::load_balancer::worker::WorkerStatus;
+use crate::raft::status::{role_name, ClusterStatus, Replication};
+use openraft::ServerState;
 use ratatui::text::{Line, Span};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
@@ -13,13 +15,21 @@ use ratatui::{
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    let cluster = app.cluster_status();
+    // Borders (2) + header row (1) + one row per member.
+    let cluster_height = cluster.members.len().max(1) as u16 + 3;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(cluster_height),
+            Constraint::Min(0),
+        ])
         .split(area);
 
-    render_header(f, chunks[0], app);
-    render_table(f, chunks[1], app);
+    render_header(f, chunks[0], app, &cluster);
+    render_cluster(f, chunks[1], &cluster);
+    render_table(f, chunks[2], app);
 
     if app.add_item_menu.is_some() {
         render_add_popup(f, area, app);
@@ -32,12 +42,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-fn render_header(f: &mut Frame, area: Rect, app: &mut App) {
+fn render_header(f: &mut Frame, area: Rect, app: &mut App, cluster: &ClusterStatus) {
     let header_layout = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(50),
             Constraint::Fill(1),
+            Constraint::Length(0),
             Constraint::Length(9),
             Constraint::Length(9),
             Constraint::Length(13),
@@ -54,7 +64,12 @@ fn render_header(f: &mut Frame, area: Rect, app: &mut App) {
         Err(_) => String::from(""),
     };
 
-    let title_text = format!("Load Balancer | {} | {}", app.node_label, current_mode);
+    let title_text = format!(
+        "Load Balancer | {} | {} | {}",
+        app.node_label,
+        cluster_summary(cluster),
+        current_mode
+    );
     let title = Paragraph::new(title_text)
         .style(Style::default().fg(Color::Cyan).bold())
         .block(Block::default().borders(Borders::ALL));
@@ -74,6 +89,83 @@ fn render_header(f: &mut Frame, area: Rect, app: &mut App) {
         .style(Style::default().fg(Color::Yellow).bold())
         .block(Block::default().borders(Borders::ALL));
     f.render_widget(options_btn, header_layout[4]);
+}
+
+/// E.g. "Leader, term 2, 3/3 voters" or "Follower, term 2, leader 1".
+fn cluster_summary(cluster: &ClusterStatus) -> String {
+    let role = role_name(cluster.role);
+    let term = cluster.term;
+    match (cluster.role, cluster.reachable_voters(), cluster.leader) {
+        (_, Some(reachable), _) => format!("{role}, term {term}, {reachable}/{} voters", cluster.voters()),
+        (_, None, Some(leader)) => format!("{role}, term {term}, leader {leader}"),
+        _ if cluster.members.is_empty() => "not in a cluster".to_string(),
+        _ => format!("{role}, term {term}, no leader"),
+    }
+}
+
+/// One row per cluster member: who leads, who votes, and (seen from the
+/// leader) whether each member keeps up with the log.
+fn render_cluster(f: &mut Frame, area: Rect, cluster: &ClusterStatus) {
+    let header = Row::new(["Node", "Role", "HTTP", "Raft", "Replication"])
+        .style(Style::default().fg(Color::Yellow).bold());
+
+    let rows: Vec<Row> = cluster
+        .members
+        .iter()
+        .map(|member| {
+            let me = if member.id == cluster.node_id { " (this)" } else { "" };
+            let role = if cluster.leader == Some(member.id) {
+                "Leader"
+            } else if member.voter {
+                "Voter"
+            } else {
+                "Learner"
+            };
+
+            let (replication, color) = match member.replication {
+                Replication::Leader => ("—".to_string(), Color::Reset),
+                Replication::UpToDate => ("up to date".to_string(), Color::Green),
+                Replication::Behind(n) => (format!("{n} entries behind"), Color::Yellow),
+                Replication::Unreachable => ("unreachable".to_string(), Color::Red),
+                Replication::Unknown => ("(known on the leader)".to_string(), Color::DarkGray),
+            };
+
+            let row_style = if cluster.leader == Some(member.id) {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+
+            Row::new(vec![
+                Cell::from(format!("{}{me}", member.id)),
+                Cell::from(role),
+                Cell::from(member.http_addr.clone()),
+                Cell::from(member.raft_addr.clone()),
+                Cell::from(replication).style(Style::default().fg(color)),
+            ])
+            .style(row_style)
+        })
+        .collect();
+
+    let applied = cluster
+        .last_applied
+        .map_or("-".to_string(), |index| index.to_string());
+    let title = match cluster.role {
+        ServerState::Leader => format!("Cluster (log {applied})"),
+        _ => format!("Cluster (applied {applied})"),
+    };
+
+    let widths = [
+        Constraint::Length(12),
+        Constraint::Length(9),
+        Constraint::Length(22),
+        Constraint::Length(22),
+        Constraint::Fill(1),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(Block::default().borders(Borders::ALL).title(title));
+    f.render_widget(table, area);
 }
 
 fn connection_bar(connections: usize, capacity: u8) -> Cell<'static> {

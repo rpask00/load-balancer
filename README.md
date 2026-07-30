@@ -202,6 +202,8 @@ curl -X POST http://127.0.0.3:1337/strategy -d '{"strategy": "Round Robin"}'   #
 curl http://127.0.0.2:21001/cluster/metrics                                      # role, term, leader
 ```
 
+A TUI on any node shows the cluster live (see [Cluster panel](#tui-controls)).
+
 What happens to workers:
 
 - a worker whose process dies is closed and removed by its owner node,
@@ -279,6 +281,19 @@ decision engine. The TUI header shows `(auto)` while auto mode is on.
 
 Or change it from the TUI (see below).
 
+## Tests
+
+```bash
+cargo test                                   # unit tests
+cargo test --test cluster -- --ignored       # 3-node cluster end to end (Linux, ~20 s)
+```
+
+The cluster test starts three real nodes on `127.0.0.11`–`127.0.0.13` (ports
+`18080` / `28080`, so it doesn't collide with a node on the defaults) with one
+worker each, and checks that the registries converge, any node proxies, a
+change made on a follower applies everywhere, a new leader takes over after
+the leader is killed, and a node shut down gracefully removes its worker.
+
 ## TUI controls
 
 | Key / Action | Effect |
@@ -294,6 +309,13 @@ either a port (e.g. `3100`, starts a local `lb_worker` process) or `ip:port`
 (e.g. `127.0.0.1:8080`, registers an external endpoint). `Enter` submits, `Esc`
 cancels. The table's *Type* column shows `local`, `external`, or `node N` for
 processes run by another node.
+
+**Cluster panel:** the header shows this node's Raft role and term (on the
+leader also how many voters it can reach, e.g. `3/3 voters`; on a follower
+the current leader). The *Cluster* panel lists every member with its role
+(Leader / Voter / Learner) and HTTP and Raft addresses. On the leader it also
+shows whether each member keeps up with the log: `up to date`,
+`N entries behind`, or `unreachable` (no response for 2 s).
 
 **Options / mode menu:** opens the strategy selector so you can switch between
 Round Robin / Least Connections / Least Load, or back to Auto.

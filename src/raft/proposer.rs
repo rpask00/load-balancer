@@ -42,6 +42,10 @@ impl Proposer {
         self.node_id
     }
 
+    pub fn raft(&self) -> &Raft {
+        &self.raft
+    }
+
     pub fn is_leader(&self) -> bool {
         self.current_leader() == Some(self.node_id)
     }
