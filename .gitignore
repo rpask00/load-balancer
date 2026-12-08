@@ -1,5 +1,4 @@
 /target
-src/bin/playground.rs
 .idea
 .vscode
 tui.log
