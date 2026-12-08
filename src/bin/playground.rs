@@ -1,8 +1,6 @@
 use clap::Parser;
 use reqwest::Client;
 use std::error::Error;
-use std::os::unix::prelude::CommandExt;
-use std::process::Command;
 
 #[derive(Parser)]
 struct Args {
